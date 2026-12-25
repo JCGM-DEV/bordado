@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 from shapely.affinity import rotate, scale, translate
 from shapely.geometry import LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon, box
-from shapely.ops import unary_union, voronoi_diagram
+from shapely.ops import nearest_points, unary_union, voronoi_diagram
 from shapely.prepared import prep
 from shapely.validation import make_valid
 
@@ -885,6 +885,29 @@ def _dominant_plumetis_angle(poly: Polygon) -> float:
     return 0.0
 
 
+def _resample_underlay_ring_adaptive(coords: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Resample an underlay ring tightly (~1.15 mm) on curves while merging straight collinear steps up to 2.4 mm."""
+    raw = _resample_ring(coords, step_mm=1.15, closed=True)
+    if len(raw) < 4:
+        return raw
+    out: list[tuple[float, float]] = [raw[0]]
+    for k in range(1, len(raw) - 1):
+        p_prev = out[-1]
+        p_cur = raw[k]
+        p_nxt = raw[k + 1]
+        d1 = _dist(p_prev, p_cur)
+        d2 = _dist(p_cur, p_nxt)
+        d_tot = _dist(p_prev, p_nxt)
+        if d1 > 1e-6 and d2 > 1e-6 and d_tot <= 2.4:
+            u1x, u1y = (p_cur[0] - p_prev[0]) / d1, (p_cur[1] - p_prev[1]) / d1
+            u2x, u2y = (p_nxt[0] - p_cur[0]) / d2, (p_nxt[1] - p_cur[1]) / d2
+            if (u1x * u2x + u1y * u2y) > 0.985:  # < ~10 deg bend -> straight segment
+                continue
+        out.append(p_cur)
+    out.append(raw[-1])
+    return out
+
+
 def _generate_plumetis_underlay(poly: Polygon) -> list[list[tuple[float, float]]]:
     """Generate dual foundation inset rings inside Plumetis shapes for loft and dense coverage."""
     blocks: list[list[tuple[float, float]]] = []
@@ -899,12 +922,12 @@ def _generate_plumetis_underlay(poly: Polygon) -> list[list[tuple[float, float]]
         for ip in _flatten_polys(inset):
             if ip.area < 0.25:
                 continue
-            pts = _resample_ring(list(ip.exterior.coords), step_mm=1.8, closed=True)
+            pts = _resample_underlay_ring_adaptive(list(ip.exterior.coords))
             if len(pts) >= 3:
                 blocks.append(pts)
             for hole in ip.interiors:
                 if LineString(hole.coords).length >= 4.0:
-                    h_pts = _resample_ring(list(hole.coords), step_mm=1.8, closed=True)
+                    h_pts = _resample_underlay_ring_adaptive(list(hole.coords))
                     if len(h_pts) >= 3:
                         blocks.append(h_pts)
     return blocks
@@ -2212,23 +2235,34 @@ def _connect_polygon_subblocks(
     ordered_subblocks: list[list[tuple[float, float]]],
     trim_distance_mm: float,
     underlay_count: int = 0,
+    prep_guard: Any = None,
+    cached_rings: list[LineString] | None = None,
 ) -> list[list[tuple[float, float]]]:
     """Merge sub-blocks inside the same polygon via hidden perimeter/underlay travel runs (no diagonal scars)."""
     if not ordered_subblocks:
         return []
+    if len(ordered_subblocks) == 1:
+        return [list(ordered_subblocks[0])]
     merged: list[list[tuple[float, float]]] = [list(ordered_subblocks[0])]
     max_internal_gap = max(trim_distance_mm, 55.0)
-    prep_guard = prep(poly.buffer(0.42, quad_segs=4))
+    if prep_guard is None:
+        prep_guard = prep(poly.buffer(0.42, quad_segs=4))
 
     # Precompute inset perimeter & hole rings once per polygon instead of once per sub-block transition
-    cached_rings: list[LineString] = []
-    for inset_d in (-0.38, -0.18):
-        g = poly.buffer(inset_d, quad_segs=4, join_style=2)
-        if g.is_empty:
-            continue
-        for subp in _flatten_polys(g):
-            cached_rings.append(LineString(subp.exterior.coords))
-            for hole in subp.interiors:
+    if cached_rings is None:
+        cached_rings = []
+        for inset_d in (-0.38, -0.18):
+            g = poly.buffer(inset_d, quad_segs=4, join_style=2)
+            if g.is_empty:
+                continue
+            for subp in _flatten_polys(g):
+                cached_rings.append(LineString(subp.exterior.coords))
+                for hole in subp.interiors:
+                    cached_rings.append(LineString(hole.coords))
+        if not cached_rings:
+            # Thin outline webs (< 0.7 mm wide) collapse under negative inset; follow the outline boundary itself
+            cached_rings.append(LineString(poly.exterior.coords))
+            for hole in poly.interiors:
                 cached_rings.append(LineString(hole.coords))
 
     for blk_idx, blk in enumerate(ordered_subblocks[1:], start=1):
@@ -2251,7 +2285,7 @@ def _connect_polygon_subblocks(
                 prep_guard=prep_guard,
                 cached_rings=cached_rings,
             )
-            if travel and len(travel) <= 65:
+            if travel and len(travel) <= 130:
                 merged[-1].extend(travel)
                 merged[-1].extend(blk)
             else:
@@ -2742,6 +2776,496 @@ def _analyze_plan_diagnostics(
     return diags
 
 
+def _build_unit_orientations(
+    unit: dict[str, Any],
+    trim_distance_mm: float,
+    add_contour: bool,
+    contour_type: str,
+) -> tuple[list[dict[str, Any]], int, int, int]:
+    """Generate physically valid (underlay-before-fill) entry/exit orientations for one polygon unit.
+
+    Orientation 0 is always the canonical geometry-anchored orientation from (min_x, min_y) so
+    unrelated pieces separated by mandatory trims stay bit-for-bit deterministic (FASE 1).
+    """
+    poly = unit["poly"]
+    all_raw_blks = unit["underlay"] + unit["tatami"] + unit["satin"] + unit["run"] + unit["contour"]
+    if not all_raw_blks:
+        return [], 0, 0, 0
+
+    ub = poly.bounds
+    canonical_anchor = (float(ub[0]), float(ub[1]))
+    u_guard = poly.buffer(0.42, quad_segs=4) if len(all_raw_blks) > 1 else None
+    prep_u_guard = prep(u_guard) if u_guard is not None else None
+    cached_rings: list[LineString] | None = None
+    if len(all_raw_blks) > 1:
+        cached_rings = []
+        for inset_d in (-0.38, -0.18):
+            g = poly.buffer(inset_d, quad_segs=4, join_style=2)
+            if g.is_empty:
+                continue
+            for subp in _flatten_polys(g):
+                cached_rings.append(LineString(subp.exterior.coords))
+                for hole in subp.interiors:
+                    cached_rings.append(LineString(hole.coords))
+        if not cached_rings:
+            cached_rings.append(LineString(poly.exterior.coords))
+            for hole in poly.interiors:
+                cached_rings.append(LineString(hole.coords))
+
+    def _compile_from(anchor_u: tuple[float, float], anchor_fill: tuple[float, float] | None = None) -> tuple[list[list[tuple[float, float]]], int, int, int]:
+        ord_u, p1 = _order_blocks_nearest_neighbor(unit["underlay"], anchor_u, poly_guard=u_guard)
+        fill_start = anchor_fill if (anchor_fill is not None) else p1
+        ord_t, p2 = _order_blocks_nearest_neighbor(unit["tatami"], fill_start, poly_guard=u_guard)
+        ord_s, p3 = _order_blocks_nearest_neighbor(unit["satin"], p2, poly_guard=u_guard)
+        ord_r, p3b = _order_blocks_nearest_neighbor(unit["run"], p3, poly_guard=u_guard)
+        ord_c, _ = _order_blocks_nearest_neighbor(unit["contour"], p3b, poly_guard=u_guard)
+        subblocks = ord_u + ord_t + ord_s + ord_r + ord_c
+        conn = _connect_polygon_subblocks(
+            poly,
+            subblocks,
+            trim_distance_mm=trim_distance_mm,
+            underlay_count=len(ord_u),
+            prep_guard=prep_u_guard,
+            cached_rings=cached_rings,
+        )
+        t_cnt = 1 if ord_t else 0
+        s_cnt = (1 if ord_s else 0) + (1 if (ord_c and add_contour and contour_type == "satin") else 0)
+        r_cnt = 1 if ord_r else 0
+        return conn, t_cnt, s_cnt, r_cnt
+
+    # Canonical orientation 0 first (guaranteed deterministic fallback)
+    conn0, t_cnt, s_cnt, r_cnt = _compile_from(canonical_anchor)
+    if not conn0:
+        return [], 0, 0, 0
+
+    orientations: list[dict[str, Any]] = []
+    seen_keys: set[tuple[float, float, float, float]] = set()
+
+    def _add_candidate(blocks: list[list[tuple[float, float]]]) -> None:
+        if not blocks or not blocks[0] or not blocks[-1]:
+            return
+        entry = blocks[0][0]
+        exit_pt = blocks[-1][-1]
+        key = (round(entry[0], 1), round(entry[1], 1), round(exit_pt[0], 1), round(exit_pt[1], 1))
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        orientations.append({"entry": entry, "exit": exit_pt, "blocks": blocks})
+
+    _add_candidate(conn0)
+
+    # Collect up to 4 extremal endpoints of actual stitch blocks in this unit
+    endpts: list[tuple[float, float]] = []
+    for blk in all_raw_blks:
+        if blk:
+            endpts.append(blk[0])
+            endpts.append(blk[-1])
+
+    extremes: list[tuple[float, float]] = []
+    if endpts:
+        cand_ext = [
+            min(endpts, key=lambda p: p[0]),
+            max(endpts, key=lambda p: p[0]),
+            min(endpts, key=lambda p: p[1]),
+            max(endpts, key=lambda p: p[1]),
+        ]
+        for pt in cand_ext:
+            if all(_dist(pt, ex) > 0.35 for ex in extremes):
+                extremes.append(pt)
+
+    # Generate alternative orientations from extremal anchors (always preserving underlay-before-fill)
+    for anc in extremes:
+        if _dist(anc, canonical_anchor) <= 0.25:
+            continue
+        c_blks, _, _, _ = _compile_from(anc)
+        _add_candidate(c_blks)
+
+    # For pieces with underlay + fill, also try starting the fill at the opposite extreme
+    # so the piece can both enter-and-exit near the same side OR pass through end-to-end.
+    if unit["underlay"] and (unit["satin"] or unit["tatami"]) and len(extremes) >= 2:
+        # Pick the two farthest extremal points (e.g. stem & tip of a leaf)
+        best_pair = (extremes[0], extremes[1])
+        best_d = -1.0
+        for i_e in range(len(extremes)):
+            for j_e in range(i_e + 1, len(extremes)):
+                d_e = _dist(extremes[i_e], extremes[j_e])
+                if d_e > best_d:
+                    best_d = d_e
+                    best_pair = (extremes[i_e], extremes[j_e])
+        ea, eb = best_pair
+        for au, af in ((ea, ea), (eb, eb), (ea, eb), (eb, ea)):
+            c_blks, _, _, _ = _compile_from(au, anchor_fill=af)
+            _add_candidate(c_blks)
+
+    # For pure single-layer units without underlay or contour (run, triple_run, fine micro-satin),
+    # reversing the entire block sequence is physically valid and cleanly swaps entry/exit.
+    if not unit["underlay"] and not unit["contour"]:
+        for cand in list(orientations):
+            rev_blks = [list(reversed(b)) for b in reversed(cand["blocks"])]
+            _add_candidate(rev_blks)
+        # If this is a single closed loop (e.g. black ring outline), add rotated start/exit variants at its extremes
+        if len(conn0) == 1 and len(conn0[0]) >= 6 and _dist(conn0[0][0], conn0[0][-1]) <= 1.0:
+            loop_pts = conn0[0][:-1] if _dist(conn0[0][0], conn0[0][-1]) < 1e-4 else list(conn0[0])
+            m_lp = len(loop_pts)
+            # For bean/triple-run sequences, only rotate at forward step indices (every 3 points) to preserve stitch lock
+            step_stride = 3 if (unit["run"] and m_lp >= 9 and _dist(loop_pts[0], loop_pts[2]) < 0.05) else 1
+            cand_indices = list(range(0, m_lp, step_stride))
+            if cand_indices:
+                rot_targets = [
+                    min(cand_indices, key=lambda idx: loop_pts[idx][0]),
+                    max(cand_indices, key=lambda idx: loop_pts[idx][0]),
+                    min(cand_indices, key=lambda idx: loop_pts[idx][1]),
+                    max(cand_indices, key=lambda idx: loop_pts[idx][1]),
+                ]
+                for r_idx in rot_targets:
+                    rot_seq = loop_pts[r_idx:] + loop_pts[:r_idx] + [loop_pts[r_idx]]
+                    _add_candidate([rot_seq])
+                    _add_candidate([list(reversed(rot_seq))])
+
+    return orientations, t_cnt, s_cnt, r_cnt
+
+
+def _optimize_color_unit_route(
+    units_meta: list[dict[str, Any]],
+    start_pos: tuple[float, float],
+    trim_distance_mm: float,
+    short_jump_threshold_mm: float,
+    leftmost_first: bool,
+) -> tuple[list[list[tuple[float, float]]], tuple[float, float]]:
+    """Order polygon units within one color via Nearest-Neighbor + 2-opt/Or-opt, DP entry/exit, and Closest-Join."""
+    m = len(units_meta)
+    if m == 0:
+        return [], start_pos
+
+    effective_trim = max(2.5, float(trim_distance_mm))
+    trim_penalty = 14.0
+    jump_penalty = 3.0
+
+    def _cost_for_dist(d: float) -> float:
+        if d >= effective_trim:
+            return d + trim_penalty
+        if d > short_jump_threshold_mm:
+            return d + jump_penalty
+        return d
+
+    orients_list: list[list[dict[str, Any]]] = [u["orientations"] for u in units_meta]
+    polys: list[Polygon] = [u["poly"] for u in units_meta]
+    has_fill: list[bool] = [bool(u.get("has_fill", False)) for u in units_meta]
+    entry_geoms: list[Any] = []
+    for idx_u in range(m):
+        if has_fill[idx_u]:
+            eg = polys[idx_u].buffer(-0.06, quad_segs=3, join_style=2)
+            entry_geoms.append(eg if (not eg.is_empty) else polys[idx_u])
+        else:
+            entry_geoms.append(None)
+
+    def _closest_join_entry(p_from: tuple[float, float], u_idx: int, target_entry: tuple[float, float]) -> tuple[float, tuple[float, float] | None]:
+        """Return (effective_dist, closest_interior_point_or_None) for Closest-Join hidden entry into fill unit."""
+        d_direct = _dist(p_from, target_entry)
+        if not has_fill[u_idx]:
+            return d_direct, None
+        eg = entry_geoms[u_idx]
+        if eg is None:
+            return d_direct, None
+        # Fast bbox rejection before exact nearest_points
+        bx0, by0, bx1, by1 = eg.bounds
+        dx_b = max(0.0, bx0 - p_from[0], p_from[0] - bx1)
+        dy_b = max(0.0, by0 - p_from[1], p_from[1] - by1)
+        if math.hypot(dx_b, dy_b) >= min(d_direct, effective_trim):
+            return d_direct, None
+        _, p_near = nearest_points(Point(p_from), eg)
+        pt_n = (float(p_near.x), float(p_near.y))
+        d_cj = _dist(p_from, pt_n)
+        if d_cj < effective_trim and d_cj + 0.35 < d_direct:
+            return d_cj, pt_n
+        return d_direct, None
+
+    # Single unit fast path
+    if m == 1:
+        or0 = orients_list[0]
+        if leftmost_first or min(_dist(start_pos, o["entry"]) for o in or0) >= effective_trim:
+            chosen = or0[0]
+        else:
+            chosen = min(or0, key=lambda o: _cost_for_dist(_dist(start_pos, o["entry"])))
+        return list(chosen["blocks"]), chosen["exit"]
+
+    # Precompute exact orientation-to-orientation transition cost matrices (including Closest-Join!)
+    # so Viterbi DP inside 2-opt/Or-opt is pure O(1) array indexing with zero distance recomputation.
+    min_pair_cost: list[list[float]] = [[0.0] * m for _ in range(m)]
+    min_pair_dist: list[list[float]] = [[0.0] * m for _ in range(m)]
+    pair_mat: list[list[list[list[float]]]] = [[[] for _ in range(m)] for _ in range(m)]
+    cj_cache: dict[tuple[int, int, int], tuple[float, tuple[float, float] | None]] = {}
+    for i in range(m):
+        ori = orients_list[i]
+        for j in range(m):
+            if i == j:
+                continue
+            orj = orients_list[j]
+            best_c = float("inf")
+            best_d = float("inf")
+            mat_ij: list[list[float]] = []
+            eg = entry_geoms[j] if has_fill[j] else None
+            eg_bounds = eg.bounds if eg is not None else None
+            for pi, oi in enumerate(ori):
+                ex = oi["exit"]
+                cj_hit: tuple[float, tuple[float, float] | None] | None = None
+                if eg is not None and eg_bounds is not None:
+                    bx0, by0, bx1, by1 = eg_bounds
+                    dx_b = max(0.0, bx0 - ex[0], ex[0] - bx1)
+                    dy_b = max(0.0, by0 - ex[1], ex[1] - by1)
+                    if math.hypot(dx_b, dy_b) < effective_trim:
+                        _, p_near = nearest_points(Point(ex), eg)
+                        pt_n = (float(p_near.x), float(p_near.y))
+                        d_cj_j = _dist(ex, pt_n)
+                        if d_cj_j < effective_trim:
+                            cj_hit = (d_cj_j, pt_n)
+                            cj_cache[(i, pi, j)] = cj_hit
+                row_costs: list[float] = []
+                for oj in orj:
+                    d_dir = _dist(ex, oj["entry"])
+                    d_eff = cj_hit[0] if (cj_hit is not None and cj_hit[0] + 0.35 < d_dir) else d_dir
+                    if d_eff < best_d:
+                        best_d = d_eff
+                    c = _cost_for_dist(d_eff)
+                    if c < best_c:
+                        best_c = c
+                    row_costs.append(c)
+                mat_ij.append(row_costs)
+            pair_mat[i][j] = mat_ij
+            min_pair_cost[i][j] = best_c
+            min_pair_dist[i][j] = best_d
+
+    start_or_costs: list[list[float]] = [
+        [_cost_for_dist(_closest_join_entry(start_pos, i, o["entry"])[0]) for o in orients_list[i]]
+        for i in range(m)
+    ]
+    start_costs: list[float] = [min(rc) for rc in start_or_costs]
+    start_min_dists: list[float] = [
+        min(_closest_join_entry(start_pos, i, o["entry"])[0] for o in orients_list[i])
+        for i in range(m)
+    ]
+
+    # Fast exact Viterbi DP over a given piece order using precomputed pair_mat
+    def _dp_evaluate(order: list[int], isolate_mandatory_trims: bool = False) -> tuple[float, list[int]]:
+        n_ord = len(order)
+        u0 = order[0]
+        k0 = len(orients_list[u0])
+        if leftmost_first or (isolate_mandatory_trims and start_min_dists[u0] >= effective_trim):
+            dp = [1e-4 * oi_idx for oi_idx in range(k0)]
+        else:
+            s0 = start_or_costs[u0]
+            dp = [s0[oi_idx] + 1e-4 * oi_idx for oi_idx in range(k0)]
+        backptrs: list[list[int]] = []
+
+        for step in range(1, n_ord):
+            prev_u = order[step - 1]
+            curr_u = order[step]
+            mat = pair_mat[prev_u][curr_u]
+            kp = len(mat)
+            kc = len(mat[0])
+            if isolate_mandatory_trims and (min_pair_dist[prev_u][curr_u] >= effective_trim):
+                # Trim occurs regardless of orientation: decouple curr_u's orientation from prev_u's exit
+                best_prev_idx = 0
+                best_prev_val = dp[0]
+                for pi in range(1, kp):
+                    if dp[pi] < best_prev_val:
+                        best_prev_val = dp[pi]
+                        best_prev_idx = pi
+                base_c = best_prev_val + effective_trim + trim_penalty
+                new_dp = [base_c + 1e-4 * ci for ci in range(kc)]
+                bp = [best_prev_idx] * kc
+            else:
+                new_dp = [0.0] * kc
+                bp = [0] * kc
+                for ci in range(kc):
+                    best_val = dp[0] + mat[0][ci]
+                    best_pi = 0
+                    for pi in range(1, kp):
+                        val = dp[pi] + mat[pi][ci]
+                        if val < best_val:
+                            best_val = val
+                            best_pi = pi
+                    new_dp[ci] = best_val + 1e-4 * ci
+                    bp[ci] = best_pi
+            dp = new_dp
+            backptrs.append(bp)
+
+        best_last = 0
+        best_last_val = dp[0]
+        for idx in range(1, len(dp)):
+            if dp[idx] < best_last_val:
+                best_last_val = dp[idx]
+                best_last = idx
+        chosen = [0] * n_ord
+        chosen[-1] = best_last
+        for step in range(n_ord - 2, -1, -1):
+            chosen[step] = backptrs[step][chosen[step + 1]]
+        return best_last_val, chosen
+
+    # Step 1: Multi-start Orientation + Closest-Join aware Nearest Neighbor (NN) initial tour
+    def _build_nn_tour(first_idx: int) -> list[int]:
+        unvisited = set(range(m))
+        unvisited.remove(first_idx)
+        tour = [first_idx]
+        cur_u = first_idx
+        if leftmost_first:
+            cur_o_idx = 0
+        else:
+            s0 = start_or_costs[first_idx]
+            cur_o_idx = min(range(len(s0)), key=lambda oi: s0[oi])
+        while unvisited:
+            best_u = -1
+            best_c = float("inf")
+            best_oi = 0
+            pm_cur = pair_mat[cur_u]
+            for cand_u in unvisited:
+                row = pm_cur[cand_u][cur_o_idx]
+                for oi, c in enumerate(row):
+                    if c < best_c:
+                        best_c = c
+                        best_u = cand_u
+                        best_oi = oi
+            tour.append(best_u)
+            unvisited.remove(best_u)
+            cur_u = best_u
+            cur_o_idx = best_oi
+        return tour
+
+    if leftmost_first:
+        order = _build_nn_tour(min(range(m), key=lambda idx: units_meta[idx]["min_x"]))
+        best_cost, _ = _dp_evaluate(order, isolate_mandatory_trims=False)
+    else:
+        seed_starts = [min(range(m), key=lambda idx: start_costs[idx])]
+        if m >= 6:
+            for ext_idx in (
+                min(range(m), key=lambda idx: units_meta[idx]["min_x"]),
+                max(range(m), key=lambda idx: units_meta[idx]["max_x"]),
+                min(range(m), key=lambda idx: units_meta[idx]["min_y"]),
+                max(range(m), key=lambda idx: units_meta[idx]["max_y"]),
+            ):
+                if ext_idx not in seed_starts:
+                    seed_starts.append(ext_idx)
+        order = _build_nn_tour(seed_starts[0])
+        best_cost, _ = _dp_evaluate(order, isolate_mandatory_trims=False)
+        for s_idx in seed_starts[1:]:
+            cand_tour = _build_nn_tour(s_idx)
+            cand_c, _ = _dp_evaluate(cand_tour, isolate_mandatory_trims=False)
+            if cand_c + 1e-3 < best_cost:
+                order = cand_tour
+                best_cost = cand_c
+
+    # Step 2: 2-opt improvement (keep index 0 fixed when leftmost_first so text stays left-to-right)
+    start_a = 1 if leftmost_first else 0
+    improved = True
+    max_passes = 25
+    pass_cnt = 0
+    while improved and pass_cnt < max_passes:
+        improved = False
+        pass_cnt += 1
+        for a in range(start_a, m - 1):
+            for b in range(a + 1, m):
+                if m > 12:
+                    old_edge = (start_costs[order[a]] if a == 0 else min_pair_cost[order[a - 1]][order[a]])
+                    new_edge = (start_costs[order[b]] if a == 0 else min_pair_cost[order[a - 1]][order[b]])
+                    if b + 1 < m:
+                        old_edge += min_pair_cost[order[b]][order[b + 1]]
+                        new_edge += min_pair_cost[order[a]][order[b + 1]]
+                    if new_edge > old_edge + 14.0:
+                        continue
+                cand_order = order[:a] + list(reversed(order[a : b + 1])) + order[b + 1 :]
+                cand_cost, _ = _dp_evaluate(cand_order, isolate_mandatory_trims=False)
+                if cand_cost + 1e-3 < best_cost:
+                    order = cand_order
+                    best_cost = cand_cost
+                    improved = True
+                    break
+            if improved:
+                break
+
+    # Step 3: Or-opt (single-piece relocation) to clean up stranded pieces missed by 2-opt
+    if m <= 120:
+        for _ in range(4):
+            or_improved = False
+            for i in range(start_a, m):
+                u_move = order[i]
+                prev_u = order[i - 1] if i > 0 else -1
+                next_u = order[i + 1] if i + 1 < m else -1
+                rem_gain = (
+                    (start_costs[u_move] if prev_u < 0 else min_pair_cost[prev_u][u_move])
+                    + (min_pair_cost[u_move][next_u] if next_u >= 0 else 0.0)
+                    - (
+                        (start_costs[next_u] if prev_u < 0 else min_pair_cost[prev_u][next_u])
+                        if next_u >= 0
+                        else 0.0
+                    )
+                )
+                base_without = order[:i] + order[i + 1 :]
+                for j in range(start_a, m):
+                    if j == i:
+                        continue
+                    ins_prev = base_without[j - 1] if j > 0 else -1
+                    ins_next = base_without[j] if j < len(base_without) else -1
+                    ins_cost = (
+                        (start_costs[u_move] if ins_prev < 0 else min_pair_cost[ins_prev][u_move])
+                        + (min_pair_cost[u_move][ins_next] if ins_next >= 0 else 0.0)
+                        - (
+                            (start_costs[ins_next] if ins_prev < 0 else min_pair_cost[ins_prev][ins_next])
+                            if ins_next >= 0
+                            else 0.0
+                        )
+                    )
+                    if ins_cost > rem_gain + 14.0:
+                        continue
+                    cand_order = base_without[:j] + [u_move] + base_without[j:]
+                    cand_cost, _ = _dp_evaluate(cand_order, isolate_mandatory_trims=False)
+                    if cand_cost + 1e-3 < best_cost:
+                        order = cand_order
+                        best_cost = cand_cost
+                        or_improved = True
+                        break
+                if or_improved:
+                    break
+            if not or_improved:
+                break
+
+    # Step 4: Final Viterbi DP choosing exact optimal entry/exit per piece
+    # (decoupling orientations across mandatory-trim gaps so FASE 1 piece isolation holds)
+    _, chosen_orients = _dp_evaluate(order, isolate_mandatory_trims=True)
+
+    combined_blocks: list[list[tuple[float, float]]] = []
+    final_exit = start_pos
+    prev_u_idx = -1
+    prev_o_idx = -1
+    for step_idx, (u_idx, o_idx) in enumerate(zip(order, chosen_orients)):
+        chosen = orients_list[u_idx][o_idx]
+        blks = [list(b) for b in chosen["blocks"]]
+
+        # Apply Closest-Join hidden underlay entry ONLY when it avoids a trim/jump and piece has top fill
+        if has_fill[u_idx] and blks and blks[0]:
+            p_src = final_exit if step_idx > 0 else (None if leftmost_first else start_pos)
+            if p_src is not None:
+                d_dir = _dist(p_src, blks[0][0])
+                cj_hit = cj_cache.get((prev_u_idx, prev_o_idx, u_idx)) if step_idx > 0 else _closest_join_entry(p_src, u_idx, blks[0][0])
+                if cj_hit is not None and cj_hit[1] is not None and cj_hit[0] < effective_trim and cj_hit[0] + 0.35 < d_dir:
+                    p_enter = cj_hit[1]
+                    travel = _travel_path_inside_polygon(
+                        p_enter,
+                        blks[0][0],
+                        polys[u_idx],
+                        allow_direct=True,
+                    )
+                    if travel and len(travel) <= 28:
+                        # Prepend hidden underlay travel from p_enter to blks[0][0] (covered by top satin/tatami)
+                        blks[0] = [p_enter] + travel[:-1] + blks[0]
+
+        combined_blocks.extend(blks)
+        final_exit = blks[-1][-1] if (blks and blks[-1]) else chosen["exit"]
+        prev_u_idx = u_idx
+        prev_o_idx = o_idx
+
+    return combined_blocks, final_exit
+
+
 def generate_stitch_plan(
     analysis_result: dict[str, Any],
     active_color_ids: list[str] | None = None,
@@ -2983,6 +3507,10 @@ def generate_stitch_plan(
     total_satin_blocks = 0
     total_run_blocks = 0
     tatami_layer_seq = 0
+    src_min_x = float("inf")
+    src_max_x = float("-inf")
+    src_min_y = float("inf")
+    src_max_y = float("-inf")
     auto_angles = (angle_deg, (angle_deg + 90.0) % 180.0, (angle_deg + 45.0) % 180.0, (angle_deg + 135.0) % 180.0)
     sewn_union: Any = None  # exact footprint of every non-outline fill already sewn (smart knock-out)
 
@@ -3079,6 +3607,22 @@ def generate_stitch_plan(
                 scaled_polys.extend(_flatten_polys(scaled_geom))
             else:
                 scaled_polys.append(orig_poly)
+
+        # Accumulate bbox of scaled source polygons (before per-layer move, pull_comp, underlay, or object overrides)
+        src_area_thresh = min(0.3, min_area_mm2) if is_text_source else min_area_mm2
+        src_candidates = [p for p in scaled_polys if p.area >= src_area_thresh]
+        if not src_candidates:
+            src_candidates = [p for p in scaled_polys if p.area > 0]
+        for sp in src_candidates:
+            sb0, sb1, sb2, sb3 = sp.bounds
+            if sb0 < src_min_x:
+                src_min_x = sb0
+            if sb1 < src_min_y:
+                src_min_y = sb1
+            if sb2 > src_max_x:
+                src_max_x = sb2
+            if sb3 > src_max_y:
+                src_max_y = sb3
 
         lx_off = float(layer.get("_offset_x_mm") or 0.0)
         ly_off = float(layer.get("_offset_y_mm") or 0.0)
@@ -3504,59 +4048,88 @@ def generate_stitch_plan(
         if layer_used_tatami and ov_angle is None:
             tatami_layer_seq += 1
 
-        # Order polygon units with nearest-neighbour (TSP greedy) from the real needle position;
-        # when starting at the origin the leftmost unit goes first so text runs left-to-right.
-        remaining_units = list(polygon_units)
-        combined_blocks: list[list[tuple[float, float]]] = []
+        # Build physically valid entry/exit orientations per piece, then optimize piece order &
+        # entry/exit via Nearest-Neighbor + 2-opt/Or-opt + Viterbi DP within this color layer.
         layer_tatami_cnt = 0
         layer_satin_cnt = 0
         layer_run_cnt = 0
-        pos_walk = cur_pos
-        first_pick = _dist(cur_pos, (0.0, 0.0)) < 1e-3 and len(remaining_units) > 1
-
-        while remaining_units:
-            if first_pick:
-                best_u_idx = min(range(len(remaining_units)), key=lambda idx: remaining_units[idx]["poly"].bounds[0])
-                first_pick = False
-            else:
-                best_u_idx = 0
-                best_u_dist = float("inf")
-                for u_idx, cand in enumerate(remaining_units):
-                    first_blk_list = cand["underlay"] or cand["tatami"] or cand["satin"] or cand["run"] or cand["contour"]
-                    for blk in first_blk_list:
-                        d_min = min(_dist(pos_walk, blk[0]), _dist(pos_walk, blk[-1]))
-                        if d_min < best_u_dist:
-                            best_u_dist = d_min
-                            best_u_idx = u_idx
-            unit = remaining_units.pop(best_u_idx)
-
-            u_guard = unit["poly"].buffer(0.42, quad_segs=4)
-            ord_u, p1 = _order_blocks_nearest_neighbor(unit["underlay"], pos_walk, poly_guard=u_guard)
-            ord_t, p2 = _order_blocks_nearest_neighbor(unit["tatami"], p1, poly_guard=u_guard)
-            ord_s, p3 = _order_blocks_nearest_neighbor(unit["satin"], p2, poly_guard=u_guard)
-            ord_r, p3b = _order_blocks_nearest_neighbor(unit["run"], p3, poly_guard=u_guard)
-            ord_c, p4 = _order_blocks_nearest_neighbor(unit["contour"], p3b, poly_guard=u_guard)
-            pos_walk = p4
-
-            # One logical block per connected region (chained internally without cuts)
-            layer_tatami_cnt += 1 if ord_t else 0
-            layer_satin_cnt += (1 if ord_s else 0) + (1 if (ord_c and add_contour and contour_type == "satin") else 0)
-            layer_run_cnt += 1 if ord_r else 0
-
-            unit_subblocks = ord_u + ord_t + ord_s + ord_r + ord_c
-            connected_unit_blocks = _connect_polygon_subblocks(
-                unit["poly"],
-                unit_subblocks,
+        units_with_orients: list[dict[str, Any]] = []
+        for unit in polygon_units:
+            orients, t_cnt, s_cnt, r_cnt = _build_unit_orientations(
+                unit,
                 trim_distance_mm=trim_distance_mm,
-                underlay_count=len(ord_u),
+                add_contour=add_contour,
+                contour_type=contour_type,
             )
-            combined_blocks.extend(connected_unit_blocks)
+            if not orients:
+                continue
+            layer_tatami_cnt += t_cnt
+            layer_satin_cnt += s_cnt
+            layer_run_cnt += r_cnt
+            # If a pure-run (no-underlay, no-contour) outline web split into multiple disconnected
+            # sub-blocks, route each disconnected sub-block independently so NN + 2-opt can interleave
+            # neighboring outline pieces instead of jumping back and forth across the entire design.
+            if (
+                not unit["underlay"]
+                and not unit["contour"]
+                and not unit["tatami"]
+                and not unit["satin"]
+                and len(orients[0]["blocks"]) > 1
+            ):
+                for sub_blk in orients[0]["blocks"]:
+                    if len(sub_blk) < 2:
+                        continue
+                    xs_b = [pt[0] for pt in sub_blk]
+                    ys_b = [pt[1] for pt in sub_blk]
+                    sub_orients = [
+                        {"entry": sub_blk[0], "exit": sub_blk[-1], "blocks": [sub_blk]},
+                    ]
+                    rev_sub = list(reversed(sub_blk))
+                    if _dist(sub_blk[0], sub_blk[-1]) > 0.25:
+                        sub_orients.append({"entry": rev_sub[0], "exit": rev_sub[-1], "blocks": [rev_sub]})
+                    units_with_orients.append(
+                        {
+                            "orientations": sub_orients,
+                            "poly": unit["poly"],
+                            "has_fill": False,
+                            "min_x": float(min(xs_b)),
+                            "max_x": float(max(xs_b)),
+                            "min_y": float(min(ys_b)),
+                            "max_y": float(max(ys_b)),
+                        }
+                    )
+            else:
+                ub = unit["poly"].bounds
+                units_with_orients.append(
+                    {
+                        "orientations": orients,
+                        "poly": unit["poly"],
+                        "has_fill": bool(unit["satin"] or unit["tatami"]),
+                        "min_x": float(ub[0]),
+                        "max_x": float(ub[2]),
+                        "min_y": float(ub[1]),
+                        "max_y": float(ub[3]),
+                    }
+                )
+
+        if not units_with_orients:
+            continue
+
+        is_pure_run_layer = (layer_tatami_cnt == 0 and layer_satin_cnt == 0 and layer_run_cnt > 0)
+        layer_short_jump = 0.65 if is_pure_run_layer else SHORT_JUMP_THRESHOLD_MM
+        leftmost_first = _dist(cur_pos, (0.0, 0.0)) < 1e-3 and len(units_with_orients) > 1
+        combined_blocks, _ = _optimize_color_unit_route(
+            units_with_orients,
+            start_pos=cur_pos,
+            trim_distance_mm=trim_distance_mm,
+            short_jump_threshold_mm=layer_short_jump,
+            leftmost_first=leftmost_first,
+        )
 
         if not combined_blocks:
             continue
 
         actual_color_idx = len(threads_meta)
-        is_pure_run_layer = (layer_tatami_cnt == 0 and layer_satin_cnt == 0 and layer_run_cnt > 0)
         color_cmds, next_pos = _compile_color_blocks(
             combined_blocks,
             color_idx=actual_color_idx,
@@ -3564,7 +4137,7 @@ def generate_stitch_plan(
             current_pos=cur_pos,
             trim_distance_mm=max(trim_distance_mm, 2.5),
             last_design_color=(color_idx == len(selected_layers) - 1),
-            short_jump_threshold_mm=(0.65 if is_pure_run_layer else SHORT_JUMP_THRESHOLD_MM),
+            short_jump_threshold_mm=layer_short_jump,
             inline_ties=is_pure_run_layer,
         )
         stitch_cnt = sum(1 for c in color_cmds if c["cmd"] == "STITCH")
@@ -3603,14 +4176,19 @@ def generate_stitch_plan(
 
     all_commands.append({"x": cur_pos[0], "y": cur_pos[1], "cmd": "END", "color_idx": max(0, len(threads_meta) - 1)})
 
-    # Center design at (0, 0) shifted by requested (design_offset_x_mm, design_offset_y_mm)
+    # Center design at (0, 0) using scaled source polygon bbox (before pull_comp / underlay / object overrides),
+    # shifted by requested (design_offset_x_mm, design_offset_y_mm)
     stitch_only_pts = [c for c in all_commands if c["cmd"] == "STITCH"]
     xs = [c["x"] for c in stitch_only_pts]
     ys = [c["y"] for c in stitch_only_pts]
     min_x, max_x = min(xs), max(xs)
     min_y, max_y = min(ys), max(ys)
-    cx = (min_x + max_x) * 0.5 - design_offset_x_mm
-    cy = (min_y + max_y) * 0.5 - design_offset_y_mm
+    if src_min_x <= src_max_x and src_min_y <= src_max_y:
+        cx = (src_min_x + src_max_x) * 0.5 - design_offset_x_mm
+        cy = (src_min_y + src_max_y) * 0.5 - design_offset_y_mm
+    else:
+        cx = (min_x + max_x) * 0.5 - design_offset_x_mm
+        cy = (min_y + max_y) * 0.5 - design_offset_y_mm
 
     for c in all_commands:
         c["x"] = round(c["x"] - cx, 3)

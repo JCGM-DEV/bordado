@@ -16,6 +16,7 @@ backend/custom_fonts/
 backend/reference_header.jpx
 uploads/
 tmp/
+scratch/
 
 # Logs & OS
 *.log

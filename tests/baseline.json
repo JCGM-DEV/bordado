@@ -1,0 +1,62 @@
+{
+  "escudo_80_3mm": {
+    "fits_hoop": true,
+    "total_stitches": 24013,
+    "tatami_blocks_count": 16,
+    "satin_blocks_count": 132,
+    "run_blocks_count": 81,
+    "color_count": 6,
+    "jump_count": 199,
+    "trim_count": 150,
+    "width_mm": 79.85,
+    "height_mm": 91.64
+  },
+  "logo_100mm": {
+    "fits_hoop": true,
+    "total_stitches": 12103,
+    "tatami_blocks_count": 17,
+    "satin_blocks_count": 52,
+    "run_blocks_count": 17,
+    "color_count": 8,
+    "jump_count": 99,
+    "trim_count": 81,
+    "width_mm": 100.1,
+    "height_mm": 78.35
+  },
+  "texto_defasd_palladio_22mm": {
+    "fits_hoop": true,
+    "total_stitches": 3047,
+    "tatami_blocks_count": 0,
+    "satin_blocks_count": 6,
+    "run_blocks_count": 0,
+    "color_count": 1,
+    "jump_count": 6,
+    "trim_count": 6,
+    "width_mm": 103.4,
+    "height_mm": 23.85
+  },
+  "texto_fsda_lato_22mm": {
+    "fits_hoop": true,
+    "total_stitches": 1728,
+    "tatami_blocks_count": 0,
+    "satin_blocks_count": 4,
+    "run_blocks_count": 0,
+    "color_count": 1,
+    "jump_count": 5,
+    "trim_count": 5,
+    "width_mm": 60.09,
+    "height_mm": 23.25
+  },
+  "texto_HOLA_palladio_22mm": {
+    "fits_hoop": true,
+    "total_stitches": 2748,
+    "tatami_blocks_count": 0,
+    "satin_blocks_count": 4,
+    "run_blocks_count": 0,
+    "color_count": 1,
+    "jump_count": 5,
+    "trim_count": 5,
+    "width_mm": 101.11,
+    "height_mm": 23.03
+  }
+}

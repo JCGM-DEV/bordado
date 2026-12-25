@@ -503,6 +503,157 @@ def _encode_preview_png_data_url(rgba: np.ndarray) -> str:
     return f"data:image/png;base64,{b64}"
 
 
+def _smooth_ring_preserving_corners(
+    ring: list[tuple[float, float]],
+    mm_per_px: float,
+    passes: int = 3,
+    corner_angle_deg: float = 100.0,
+) -> list[tuple[float, float]]:
+    """Vectorize and smooth a raster contour ring with corner-preserving Chaikin subdivision.
+
+    Uses resolution-proportional RDP pre-decimation to eliminate 1-px pixel staircases,
+    detects sharp corners (< corner_angle_deg) so they remain crisp, and applies
+    pixel-scale-bounded Chaikin passes (keeping long straight segments straight and
+    preventing shrinkage/bowing) with a topology validity guard for thin slivers.
+    """
+    pts = list(ring[:-1]) if (len(ring) >= 2 and ring[0] == ring[-1]) else list(ring)
+    if len(pts) < 4:
+        return list(ring)
+
+    mm_px = max(1e-4, float(mm_per_px))
+    n_passes = max(1, min(4, int(passes)))
+
+    def _interior_angle_deg(
+        p_prev: tuple[float, float],
+        p_curr: tuple[float, float],
+        p_next: tuple[float, float],
+    ) -> float:
+        ax, ay = p_prev[0] - p_curr[0], p_prev[1] - p_curr[1]
+        bx, by = p_next[0] - p_curr[0], p_next[1] - p_curr[1]
+        la = math.hypot(ax, ay)
+        lb = math.hypot(bx, by)
+        if la < 1e-9 or lb < 1e-9:
+            return 180.0
+        cos_v = max(-1.0, min(1.0, (ax * bx + ay * by) / (la * lb)))
+        return math.degrees(math.acos(cos_v))
+
+    def _bounded_chaikin_chain(
+        chain: list[tuple[float, float]],
+        closed: bool,
+        max_cut_mm: float,
+    ) -> list[tuple[float, float]]:
+        cur = list(chain)
+        if len(cur) < 3:
+            return cur
+        for p_idx in range(n_passes):
+            cut_cap = max_cut_mm * (0.5 ** p_idx)
+            m = len(cur)
+            if closed:
+                nxt: list[tuple[float, float]] = []
+                for i in range(m):
+                    p0 = cur[i]
+                    p1 = cur[(i + 1) % m]
+                    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+                    elen = math.hypot(dx, dy)
+                    if elen < 1e-9:
+                        continue
+                    t = min(0.25, cut_cap / elen)
+                    nxt.append((p0[0] + t * dx, p0[1] + t * dy))
+                    nxt.append((p1[0] - t * dx, p1[1] - t * dy))
+                cur = nxt
+            else:
+                nxt = [cur[0]]
+                for i in range(m - 1):
+                    p0 = cur[i]
+                    p1 = cur[i + 1]
+                    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+                    elen = math.hypot(dx, dy)
+                    if elen < 1e-9:
+                        continue
+                    t = min(0.25, cut_cap / elen)
+                    if i > 0:
+                        nxt.append((p0[0] + t * dx, p0[1] + t * dy))
+                    if i < m - 2:
+                        nxt.append((p1[0] - t * dx, p1[1] - t * dy))
+                nxt.append(cur[-1])
+                cur = nxt
+        return cur
+
+    arr = np.asarray(pts, dtype=np.float32).reshape(-1, 1, 2)
+    eps_post = max(0.012, min(0.032, 0.20 * mm_px))
+    max_cut_mm = 2.0 * mm_px
+
+    # Try primary resolution-proportional tolerance first; fall back to finer tolerance if a thin sliver self-intersects
+    for eps_factor in (0.75, 0.35):
+        eps_pre = max(0.015, eps_factor * mm_px)
+        approx = cv2.approxPolyDP(arr, eps_pre, closed=True)
+        if len(approx) < 3:
+            continue
+
+        verts: list[tuple[float, float]] = [(float(p[0][0]), float(p[0][1])) for p in approx]
+        n = len(verts)
+
+        # Detect sharp corners (< corner_angle_deg) + 1-px beveled sharp corners
+        is_corner = [
+            _interior_angle_deg(verts[(i - 1) % n], verts[i], verts[(i + 1) % n]) < corner_angle_deg
+            for i in range(n)
+        ]
+        edge_lens = [
+            math.hypot(verts[(i + 1) % n][0] - verts[i][0], verts[(i + 1) % n][1] - verts[i][1])
+            for i in range(n)
+        ]
+        bevel_max = 2.2 * mm_px
+        long_min = 3.0 * mm_px
+        if n >= 4:
+            for i in range(n):
+                j = (i + 1) % n
+                if edge_lens[i] <= bevel_max and edge_lens[(i - 1) % n] >= long_min and edge_lens[j] >= long_min:
+                    p_prev = verts[(i - 1) % n]
+                    p_i = verts[i]
+                    p_j = verts[j]
+                    p_next = verts[(j + 1) % n]
+                    ax, ay = p_prev[0] - p_i[0], p_prev[1] - p_i[1]
+                    bx, by = p_next[0] - p_j[0], p_next[1] - p_j[1]
+                    la, lb = math.hypot(ax, ay), math.hypot(bx, by)
+                    if la > 1e-9 and lb > 1e-9:
+                        cos_v = max(-1.0, min(1.0, (ax * bx + ay * by) / (la * lb)))
+                        if math.degrees(math.acos(cos_v)) < corner_angle_deg:
+                            is_corner[i] = True
+                            is_corner[j] = True
+
+        corner_indices = [i for i, flag in enumerate(is_corner) if flag]
+        if not corner_indices:
+            smoothed_pts = _bounded_chaikin_chain(verts, closed=True, max_cut_mm=max_cut_mm)
+        else:
+            smoothed_pts = []
+            num_c = len(corner_indices)
+            for ci in range(num_c):
+                start_i = corner_indices[ci]
+                end_i = corner_indices[(ci + 1) % num_c]
+                chain: list[tuple[float, float]] = [verts[start_i]]
+                k = (start_i + 1) % n
+                while k != end_i:
+                    chain.append(verts[k])
+                    k = (k + 1) % n
+                chain.append(verts[end_i])
+                smoothed_pts.extend(
+                    _bounded_chaikin_chain(chain, closed=False, max_cut_mm=max_cut_mm)[:-1]
+                )
+
+        if len(smoothed_pts) < 3:
+            continue
+
+        s_arr = np.asarray(smoothed_pts, dtype=np.float32).reshape(-1, 1, 2)
+        final_approx = cv2.approxPolyDP(s_arr, eps_post, closed=True)
+        cand = [(float(p[0][0]), float(p[0][1])) for p in final_approx] if len(final_approx) >= 3 else smoothed_pts
+        if cand[0] != cand[-1]:
+            cand.append(cand[0])
+        if Polygon(cand).is_valid:
+            return cand
+
+    return list(ring)
+
+
 def _extract_shapely_polygons(
     mask: np.ndarray,
     mm_per_px_x: float,
@@ -541,6 +692,7 @@ def _extract_shapely_polygons(
     hier = hierarchy[0]
     half_w = width_mm * 0.5
     half_h = height_mm * 0.5
+    mm_per_px = 0.5 * (mm_per_px_x + mm_per_px_y)
 
     def _cnt_to_mm_ring(cnt: np.ndarray) -> list[tuple[float, float]]:
         pts = cnt.reshape(-1, 2).astype(np.float64) - 1.0  # remove 1px pad
@@ -564,6 +716,15 @@ def _extract_shapely_polygons(
         if len(shell) < 4:
             continue
 
+        smooth_shell = _smooth_ring_preserving_corners(shell, mm_per_px=mm_per_px)
+        shell_geom = Polygon(smooth_shell)
+        if not shell_geom.is_valid:
+            shell_geom = make_valid(shell_geom)
+        if shell_geom.is_empty or shell_geom.area < min_area_mm2 * 0.5:
+            shell_geom = Polygon(shell)
+            if not shell_geom.is_valid:
+                shell_geom = make_valid(shell_geom)
+
         holes: list[list[tuple[float, float]]] = []
         child_idx = int(hier[idx][2])
         while child_idx != -1:
@@ -574,15 +735,17 @@ def _extract_shapely_polygons(
                     holes.append(hole_ring)
             child_idx = int(hier[child_idx][0])  # next sibling hole
 
-        shell_geom = Polygon(shell)
-        if not shell_geom.is_valid:
-            shell_geom = make_valid(shell_geom)
         if holes:
             hole_geoms = []
             for h_ring in holes:
-                hg = Polygon(h_ring)
+                smooth_h = _smooth_ring_preserving_corners(h_ring, mm_per_px=mm_per_px)
+                hg = Polygon(smooth_h)
                 if not hg.is_valid:
                     hg = make_valid(hg)
+                if hg.is_empty or hg.area < min_area_mm2 * 0.4:
+                    hg = Polygon(h_ring)
+                    if not hg.is_valid:
+                        hg = make_valid(hg)
                 if not hg.is_empty:
                     hole_geoms.append(hg)
             poly = shell_geom.difference(unary_union(hole_geoms)) if hole_geoms else shell_geom
@@ -591,16 +754,9 @@ def _extract_shapely_polygons(
         if not poly.is_valid:
             poly = make_valid(poly)
 
-        # Smooth polygon gently and simplify while preserving small letter holes and thin outlines
-        candidates = _flatten_polygons(poly)
-        for p in candidates:
-            smoothed = p.buffer(0.05, join_style=1).buffer(-0.05, join_style=1)
-            smoothed = smoothed.simplify(0.04, preserve_topology=True)
-            if not smoothed.is_valid:
-                smoothed = make_valid(smoothed)
-            for final_p in _flatten_polygons(smoothed):
-                if final_p.area >= min_area_mm2:
-                    polygons.append(final_p)
+        for final_p in _flatten_polygons(poly):
+            if final_p.area >= min_area_mm2:
+                polygons.append(final_p)
 
     return polygons
 
