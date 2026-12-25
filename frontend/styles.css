@@ -1029,6 +1029,73 @@ input[type="range"] {
   cursor: not-allowed;
 }
 
+.tool-btn-move.active {
+  background: #0f766e;
+  border-color: #0f766e;
+  color: #ffffff;
+}
+
+.move-mode-bar {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(8px);
+  border: 1px solid #0f766e;
+  border-radius: 999px;
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.18);
+  z-index: 26;
+  cursor: default;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.move-scope-group {
+  display: inline-flex;
+  border: 1px solid #cbd5e1;
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.move-scope-btn {
+  padding: 4px 10px;
+  border: none;
+  background: #ffffff;
+  color: #334155;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.move-scope-btn.active {
+  background: #0f766e;
+  color: #ffffff;
+}
+
+.move-coord {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #334155;
+}
+
+.move-coord input {
+  width: 58px;
+  padding: 3px 5px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-size: 11.5px;
+  text-align: right;
+}
+
 .tool-btn-edit.active {
   background: #0284c7;
   border-color: #0284c7;
@@ -1066,7 +1133,7 @@ input[type="range"] {
 .piece-inspector {
   position: absolute;
   top: 14px;
-  right: 14px;
+  left: 14px;
   width: 248px;
   background: rgba(255, 255, 255, 0.96);
   backdrop-filter: blur(8px);
@@ -1074,7 +1141,7 @@ input[type="range"] {
   border-radius: 12px;
   padding: 11px 12px;
   box-shadow: 0 12px 30px rgba(15, 23, 42, 0.18);
-  z-index: 25;
+  z-index: 40;
   cursor: default;
 }
 
@@ -1334,6 +1401,159 @@ input[type="range"] {
 .ab-nav-btn:disabled {
   opacity: 0.4;
   cursor: not-allowed;
+}
+
+/* Interactive Hybrid Manual Guide Panel */
+.tool-btn-guide {
+  border-color: #c7d2fe;
+  background: #eef2ff;
+  color: #3730a3;
+}
+
+.tool-btn-guide:hover:not(:disabled),
+.tool-btn-guide.active {
+  background: #4f46e5;
+  border-color: #4338ca;
+  color: #ffffff;
+}
+
+.manual-guide-panel {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  width: 370px;
+  max-width: calc(100% - 24px);
+  max-height: calc(100% - 24px);
+  overflow-y: auto;
+  z-index: 35;
+  background: rgba(255, 255, 255, 0.97);
+  backdrop-filter: blur(8px);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.18);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mg-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 8px;
+}
+
+.mg-header h3 {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #1e1b4b;
+}
+
+.mg-intro {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.mg-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mg-step {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 10px;
+}
+
+.mg-num {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: #4f46e5;
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.mg-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+}
+
+.mg-body strong {
+  font-size: 12.2px;
+  color: var(--text);
+}
+
+.mg-body p {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.mg-body code {
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  background: #e2e8f0;
+  color: #0f172a;
+  padding: 0 4px;
+  border-radius: 4px;
+}
+
+.mg-action-btn {
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 4px 9px;
+  border-radius: 6px;
+  border: 1px solid #c7d2fe;
+  background: #ffffff;
+  color: #3730a3;
+  font-size: 11.2px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mg-action-btn:hover {
+  background: #eef2ff;
+  border-color: #818cf8;
+}
+
+.mg-shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  justify-content: center;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.mg-shortcuts kbd {
+  font-family: ui-monospace, monospace;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  border-radius: 4px;
+  padding: 1px 5px;
+  color: #0f172a;
 }
 
 @media (max-width: 1120px) {

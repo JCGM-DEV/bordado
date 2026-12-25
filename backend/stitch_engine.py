@@ -685,10 +685,38 @@ def _extract_medial_axis_paths(
         if ln.length < 0.35:
             continue
         is_closed = (ch[0] == ch[-1]) and len(ch) >= 4
-        ln_s = ln.simplify(0.12, preserve_topology=False)
+        is_micro = poly.area < 8.0
+        simp_tol = 0.03 if is_micro else 0.06
+        ln_s = ln.simplify(simp_tol, preserve_topology=False)
         if ln_s.is_empty or len(ln_s.coords) < 2:
             ln_s = ln
         sampled = _resample_ring(list(ln_s.coords), step_mm=step_mm, closed=is_closed)
+        if is_micro and len(sampled) >= 4:
+            if is_closed:
+                core = sampled[:-1]
+                for _ in range(2):
+                    n_c = len(core)
+                    core = [
+                        (
+                            0.25 * core[(i - 1) % n_c][0] + 0.50 * core[i][0] + 0.25 * core[(i + 1) % n_c][0],
+                            0.25 * core[(i - 1) % n_c][1] + 0.50 * core[i][1] + 0.25 * core[(i + 1) % n_c][1],
+                        )
+                        for i in range(n_c)
+                    ]
+                sampled = core + [core[0]]
+            else:
+                for _ in range(2):
+                    sampled = (
+                        [sampled[0]]
+                        + [
+                            (
+                                0.25 * sampled[i - 1][0] + 0.50 * sampled[i][0] + 0.25 * sampled[i + 1][0],
+                                0.25 * sampled[i - 1][1] + 0.50 * sampled[i][1] + 0.25 * sampled[i + 1][1],
+                            )
+                            for i in range(1, len(sampled) - 1)
+                        ]
+                        + [sampled[-1]]
+                    )
         if len(sampled) >= 2:
             raw_items.append((sampled, ch[0], ch[-1]))
 
@@ -803,14 +831,17 @@ def _extract_medial_axis_paths(
 
 def _generate_single_run_blocks(poly: Polygon, stitch_length_mm: float = 2.0) -> list[list[tuple[float, float]]]:
     """Generate clean single-pass running stitches along the medial axis for delicate ink outline webs."""
-    step = min(2.0, max(1.0, stitch_length_mm * 0.55))
+    if poly.area < 6.0 and poly.length < 22.0:
+        step = 0.55
+    else:
+        step = min(1.15, max(0.80, stitch_length_mm * 0.30))
     paths = _extract_medial_axis_paths(poly, step_mm=step)
     return [p for p in paths if len(p) >= 2]
 
 
 def _generate_triple_run_blocks(poly: Polygon, stitch_length_mm: float = 2.2) -> list[list[tuple[float, float]]]:
     """Generate true segment-by-segment Bean Stitch (Triple Run) along the medial axis with hidden skeleton travel."""
-    step = min(2.2, max(1.3, stitch_length_mm * 0.58))
+    step = min(1.40, max(0.95, stitch_length_mm * 0.36))
     return [p for p in _extract_medial_axis_paths(poly, step_mm=step, triple_bean=True) if len(p) >= 2]
 
 
@@ -1237,6 +1268,466 @@ def _chords_covered_geometry(
     return merged.buffer(0.10, quad_segs=2, join_style=2)
 
 
+def _decompose_satin_columns(
+    poly: Polygon,
+    row_step: float,
+    pull_comp_mm: float,
+    width_cache: dict[Any, float] | None = None,
+) -> list[list[tuple[float, float]]]:
+    """Wilcom-style skeleton-graph column decomposer: merges collinear strokes through junctions,
+    orders secondary serifs/bars under primary stems, tucks junctions seamlessly, and smooths normals."""
+    work = poly.buffer(min(0.60, pull_comp_mm * 0.65), quad_segs=4, join_style=1) if pull_comp_mm > 0 else poly
+    work = unary_union(_flatten_polys(work)) if not work.is_empty else poly
+
+    iso_q = (poly.length * poly.length) / (4.0 * math.pi * max(1e-6, poly.area))
+    if len(poly.interiors) == 0 and poly.area < 5.0 and iso_q < 2.2:
+        return _generate_scanline_branches(
+            work, density_mm=max(0.15, row_step), stitch_length_mm=3.8, angle_deg=45.0, satin_mode=True
+        )
+
+    minx, miny, maxx, maxy = poly.bounds
+    span = max(1.0, maxx - minx, maxy - miny)
+    px_per_mm = min(14.0, max(8.0, 600.0 / span))
+    pad = 4
+    w_px = int(math.ceil((maxx - minx) * px_per_mm)) + 2 * pad + 2
+    h_px = int(math.ceil((maxy - miny) * px_per_mm)) + 2 * pad + 2
+    mask = np.zeros((h_px, w_px), dtype=np.uint8)
+
+    def _to_px(coords: Any) -> np.ndarray:
+        arr = np.array(coords, dtype=np.float64)
+        arr[:, 0] = (arr[:, 0] - minx) * px_per_mm + pad
+        arr[:, 1] = (arr[:, 1] - miny) * px_per_mm + pad
+        return np.round(arr).astype(np.int32)
+
+    cv2.fillPoly(mask, [_to_px(poly.exterior.coords)], 1)
+    for hole in poly.interiors:
+        cv2.fillPoly(mask, [_to_px(hole.coords)], 0)
+
+    dt = cv2.distanceTransform(mask, cv2.DIST_L2, 5) / px_per_mm
+    sk = _zhang_suen_thin(mask)
+    ys, xs = np.nonzero(sk)
+    pts_set = set(zip(xs.tolist(), ys.tolist()))
+    if len(pts_set) < 2:
+        return []
+
+    def _dt_at(x_mm: float, y_mm: float) -> float:
+        px = int(round((x_mm - minx) * px_per_mm + pad))
+        py = int(round((y_mm - miny) * px_per_mm + pad))
+        px = max(0, min(w_px - 1, px))
+        py = max(0, min(h_px - 1, py))
+        return float(dt[py, px])
+
+    # Triangle-free 8-connected skeleton graph
+    adj: dict[tuple[int, int], list[tuple[int, int]]] = {p: [] for p in pts_set}
+    for x, y in pts_set:
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nb = (x + dx, y + dy)
+            if nb in pts_set:
+                adj[(x, y)].append(nb)
+        for dx, dy in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
+            nb = (x + dx, y + dy)
+            if nb in pts_set and (x + dx, y) not in pts_set and (x, y + dy) not in pts_set:
+                adj[(x, y)].append(nb)
+
+    def _ek(a: tuple[int, int], b: tuple[int, int]) -> tuple[tuple[int, int], tuple[int, int]]:
+        return (a, b) if a < b else (b, a)
+
+    visited_edges: set[tuple[tuple[int, int], tuple[int, int]]] = set()
+    raw_chains: list[list[tuple[int, int]]] = []
+
+    nodes = [u for u, nbs in adj.items() if len(nbs) != 2]
+    for u in nodes:
+        for v in adj[u]:
+            if _ek(u, v) in visited_edges:
+                continue
+            ch = [u, v]
+            visited_edges.add(_ek(u, v))
+            prev_n, cur_n = u, v
+            while len(adj[cur_n]) == 2:
+                nxt_n = adj[cur_n][0] if adj[cur_n][1] == prev_n else adj[cur_n][1]
+                if _ek(cur_n, nxt_n) in visited_edges:
+                    break
+                visited_edges.add(_ek(cur_n, nxt_n))
+                ch.append(nxt_n)
+                prev_n, cur_n = cur_n, nxt_n
+            raw_chains.append(ch)
+
+    for u, nbs in adj.items():
+        if len(nbs) != 2:
+            continue
+        for v in nbs:
+            if _ek(u, v) in visited_edges:
+                continue
+            ch = [u, v]
+            visited_edges.add(_ek(u, v))
+            prev_n, cur_n = u, v
+            while cur_n != u and len(adj[cur_n]) == 2:
+                nxt_n = adj[cur_n][0] if adj[cur_n][1] == prev_n else adj[cur_n][1]
+                if _ek(cur_n, nxt_n) in visited_edges:
+                    break
+                visited_edges.add(_ek(cur_n, nxt_n))
+                ch.append(nxt_n)
+                prev_n, cur_n = cur_n, nxt_n
+            raw_chains.append(ch)
+
+    if not raw_chains:
+        return []
+
+    # Build chain objects & prune spurious corner spurs inside flat caps/serifs
+    all_objs: list[dict[str, Any]] = []
+    for ch in raw_chains:
+        if len(ch) < 2:
+            continue
+        mm_pts = [(minx + (x - pad) / px_per_mm, miny + (y - pad) / px_per_mm) for x, y in ch]
+        L_mm = LineString(mm_pts).length
+        d0 = len(adj[ch[0]])
+        d1 = len(adj[ch[-1]])
+        r0 = float(dt[ch[0][1], ch[0][0]])
+        r1 = float(dt[ch[-1][1], ch[-1][0]])
+        is_closed = (ch[0] == ch[-1]) and len(ch) >= 4
+        all_objs.append(
+            {
+                "pts": mm_pts,
+                "u0": None if (is_closed or d0 < 3) else ch[0],
+                "u1": None if (is_closed or d1 < 3) else ch[-1],
+                "closed": is_closed,
+                "len": L_mm,
+                "d0": d0,
+                "d1": d1,
+                "r0": r0,
+                "r1": r1,
+            }
+        )
+
+    kept_objs: list[dict[str, Any]] = []
+    for obj in all_objs:
+        if obj["closed"]:
+            kept_objs.append(obj)
+            continue
+        d0, d1 = obj["d0"], obj["d1"]
+        is_spur = False
+        if d0 == 1 and d1 >= 3:
+            is_spur = obj["len"] < max(1.0, min(2.4, obj["r1"] * 1.15))
+        elif d1 == 1 and d0 >= 3:
+            is_spur = obj["len"] < max(1.0, min(2.4, obj["r0"] * 1.15))
+        if not is_spur:
+            kept_objs.append(obj)
+    if not kept_objs:
+        kept_objs = [max(all_objs, key=lambda o: o["len"])]
+
+    # Merge collinear strokes through deg >= 3 junctions (Wilcom stroke continuity)
+    def _outward_tangent(pts_seq: list[tuple[float, float]], at_start: bool) -> tuple[float, float]:
+        seq = pts_seq if at_start else list(reversed(pts_seq))
+        origin = seq[0]
+        acc = 0.0
+        target = seq[-1]
+        for k in range(1, len(seq)):
+            acc += _dist(seq[k - 1], seq[k])
+            target = seq[k]
+            if acc >= 1.2:
+                break
+        vx, vy = target[0] - origin[0], target[1] - origin[1]
+        vl = math.hypot(vx, vy)
+        if vl < 1e-6:
+            return (0.0, 0.0)
+        return (vx / vl, vy / vl)
+
+    def _orient_at_junction(obj: dict[str, Any], jnode: tuple[int, int], want_start: bool) -> list[tuple[float, float]]:
+        is_s = obj["u0"] == jnode
+        pts = obj["pts"]
+        if (want_start and is_s) or (not want_start and not is_s):
+            return list(pts)
+        return list(reversed(pts))
+
+    merged_any = True
+    while merged_any:
+        merged_any = False
+        by_junc: dict[tuple[int, int], list[tuple[int, bool]]] = {}
+        for idx_c, obj in enumerate(kept_objs):
+            if obj["closed"]:
+                continue
+            if obj["u0"] is not None:
+                by_junc.setdefault(obj["u0"], []).append((idx_c, True))
+            if obj["u1"] is not None and obj["u1"] != obj["u0"]:
+                by_junc.setdefault(obj["u1"], []).append((idx_c, False))
+        for jnode, inc in by_junc.items():
+            if len(inc) < 2:
+                continue
+            best_pair = None
+            best_dot = -0.78  # continuation angle >= ~141 deg
+            for a_i in range(len(inc)):
+                idx_a, start_a = inc[a_i]
+                ta = _outward_tangent(kept_objs[idx_a]["pts"], start_a)
+                if ta == (0.0, 0.0):
+                    continue
+                for b_i in range(a_i + 1, len(inc)):
+                    idx_b, start_b = inc[b_i]
+                    if idx_a == idx_b:
+                        continue
+                    tb = _outward_tangent(kept_objs[idx_b]["pts"], start_b)
+                    if tb == (0.0, 0.0):
+                        continue
+                    dp = ta[0] * tb[0] + ta[1] * tb[1]
+                    if dp < best_dot:
+                        best_dot = dp
+                        best_pair = (idx_a, start_a, idx_b, start_b)
+            if best_pair is not None:
+                idx_a, start_a, idx_b, start_b = best_pair
+                oa = kept_objs[idx_a]
+                ob = kept_objs[idx_b]
+                pa = _orient_at_junction(oa, jnode, want_start=False)
+                pb = _orient_at_junction(ob, jnode, want_start=True)
+                other_a = oa["u1"] if oa["u0"] == jnode else oa["u0"]
+                other_b = ob["u1"] if ob["u0"] == jnode else ob["u0"]
+                new_pts = pa + pb[1:]
+                new_closed = other_a is not None and other_a == other_b
+                new_obj = {
+                    "pts": new_pts,
+                    "u0": None if new_closed else other_a,
+                    "u1": None if new_closed else other_b,
+                    "closed": new_closed,
+                    "len": LineString(new_pts).length,
+                    "d0": 3 if other_a is not None else 1,
+                    "d1": 3 if other_b is not None else 1,
+                    "r0": _dt_at(new_pts[0][0], new_pts[0][1]),
+                    "r1": _dt_at(new_pts[-1][0], new_pts[-1][1]),
+                }
+                hi, lo = max(idx_a, idx_b), min(idx_a, idx_b)
+                kept_objs.pop(hi)
+                kept_objs.pop(lo)
+                kept_objs.append(new_obj)
+                merged_any = True
+                break
+
+    # Order columns: secondary bars/serifs FIRST, primary stems/bowls ON TOP (Wilcom tuck order)
+    kept_objs.sort(key=lambda o: o["len"])
+
+    step_c = max(0.10, row_step)
+    columns: list[list[tuple[float, float]]] = []
+    all_chord_groups: list[list[tuple[tuple[float, float], tuple[float, float]]]] = []
+
+    for col in kept_objs:
+        if col["len"] < 0.65:
+            continue
+        is_closed = bool(col["closed"])
+        ln = LineString(col["pts"] + ([col["pts"][0]] if is_closed and col["pts"][0] != col["pts"][-1] else []))
+        n = max(4 if is_closed else 3, int(round(ln.length / step_c)))
+        if is_closed:
+            xy = [(p.x, p.y) for p in (ln.interpolate(ln.length * k / n) for k in range(n))]
+            for _ in range(4):
+                xy = [
+                    (
+                        (xy[(i - 1) % n][0] + 2.0 * xy[i][0] + xy[(i + 1) % n][0]) / 4.0,
+                        (xy[(i - 1) % n][1] + 2.0 * xy[i][1] + xy[(i + 1) % n][1]) / 4.0,
+                    )
+                    for i in range(n)
+                ]
+            xy.append(xy[0])
+        else:
+            xy = [(p.x, p.y) for p in (ln.interpolate(ln.length * k / n) for k in range(n + 1))]
+            for _ in range(4):
+                xy = (
+                    [xy[0]]
+                    + [
+                        (
+                            (xy[i - 1][0] + 2.0 * xy[i][0] + xy[i + 1][0]) / 4.0,
+                            (xy[i - 1][1] + 2.0 * xy[i][1] + xy[i + 1][1]) / 4.0,
+                        )
+                        for i in range(1, len(xy) - 1)
+                    ]
+                    + [xy[-1]]
+                )
+
+            # Extend free tips flush to flat caps/leaves; tuck junction ends 0.45 mm into parent stem
+            def _extend_col_end(seq: list[tuple[float, float]], is_start: bool, is_junc: bool, r_end: float) -> list[tuple[float, float]]:
+                if len(seq) < 3:
+                    return seq
+                s = list(reversed(seq)) if is_start else list(seq)
+                look = min(len(s) - 1, max(2, int(round(1.0 / step_c))))
+                vx, vy = s[-1][0] - s[-1 - look][0], s[-1][1] - s[-1 - look][1]
+                vl = math.hypot(vx, vy)
+                if vl < 1e-6:
+                    return seq
+                ux, uy = vx / vl, vy / vl
+                nx_e, ny_e = -uy, ux
+                tip = s[-1]
+                if is_junc:
+                    # Tuck branch cleanly underneath parent stem (zero triangular gap)
+                    tuck = 0.45
+                    d_t = step_c
+                    while d_t <= tuck + 1e-6:
+                        pt_t = (tip[0] + ux * d_t, tip[1] + uy * d_t)
+                        if work.covers(Point(pt_t)) or work.distance(Point(pt_t)) < 0.25:
+                            s.append(pt_t)
+                        else:
+                            break
+                        d_t += step_c
+                else:
+                    max_ext = max(0.8, r_end * 1.25 + 0.6)
+                    probe_h = max(0.8, r_end * 1.15 + 0.3)
+                    ext_d = step_c
+                    while ext_d <= max_ext:
+                        cx_p = tip[0] + ux * ext_d
+                        cy_p = tip[1] + uy * ext_d
+                        p_probe = LineString(
+                            [(cx_p - nx_e * probe_h, cy_p - ny_e * probe_h), (cx_p + nx_e * probe_h, cy_p + ny_e * probe_h)]
+                        )
+                        if not work.covers(Point(cx_p, cy_p)) or not work.intersects(p_probe):
+                            break
+                        s.append((cx_p, cy_p))
+                        ext_d += step_c
+                return list(reversed(s)) if is_start else s
+
+            xy = _extend_col_end(xy, is_start=True, is_junc=(col["u0"] is not None), r_end=max(0.4, col["r0"]))
+            xy = _extend_col_end(xy, is_start=False, is_junc=(col["u1"] is not None), r_end=max(0.4, col["r1"]))
+
+        if len(xy) < 2:
+            continue
+
+        # Smooth consistent unit normals (6 Laplacian passes for glassy Wilcom satin flow)
+        m_len = len(xy)
+        raw_n: list[tuple[float, float]] = []
+        for i in range(m_len):
+            if is_closed and i < m_len - 1:
+                a = xy[(i - 2) % (m_len - 1)]
+                b = xy[(i + 2) % (m_len - 1)]
+            else:
+                a = xy[max(0, i - 2)]
+                b = xy[min(m_len - 1, i + 2)]
+            tx, ty = b[0] - a[0], b[1] - a[1]
+            tl = math.hypot(tx, ty)
+            if tl < 1e-9:
+                raw_n.append(raw_n[-1] if raw_n else (1.0, 0.0))
+            else:
+                nx, ny = -ty / tl, tx / tl
+                if raw_n and (raw_n[-1][0] * nx + raw_n[-1][1] * ny) < 0:
+                    nx, ny = -nx, -ny
+                raw_n.append((nx, ny))
+
+        for _ in range(6):
+            sm_n: list[tuple[float, float]] = []
+            for i in range(m_len):
+                if is_closed and i < m_len - 1:
+                    pn = raw_n[(i - 1) % (m_len - 1)]
+                    nn = raw_n[(i + 1) % (m_len - 1)]
+                    vx = pn[0] + 2.0 * raw_n[i][0] + nn[0]
+                    vy = pn[1] + 2.0 * raw_n[i][1] + nn[1]
+                elif i == 0 or i == m_len - 1:
+                    vx, vy = raw_n[i]
+                else:
+                    vx = raw_n[i - 1][0] + 2.0 * raw_n[i][0] + raw_n[i + 1][0]
+                    vy = raw_n[i - 1][1] + 2.0 * raw_n[i][1] + raw_n[i + 1][1]
+                vl = math.hypot(vx, vy)
+                sm_n.append((vx / vl, vy / vl) if vl > 1e-9 else raw_n[i])
+            raw_n = sm_n
+
+        # Sample local half-widths from Euclidean distance transform to clamp T-junction spikes cleanly
+        r_samples = sorted(_dt_at(x, y) for x, y in xy)
+        r_med = r_samples[len(r_samples) // 2]
+        side_cap = min(SATIN_MAX_WIDTH_MM * 0.5, max(0.9, r_med * 1.38 + 0.28))
+        reach = min(SATIN_MAX_WIDTH_MM * 0.5 + 0.8, side_cap * 1.6)
+
+        chords_c: list[tuple[tuple[float, float], tuple[float, float]]] = []
+        n_xy = len(xy)
+        for idx_c, ((x, y), (nx, ny)) in enumerate(zip(xy, raw_n)):
+            probe = LineString([(x - nx * reach, y - ny * reach), (x + nx * reach, y + ny * reach)])
+            inter = work.intersection(probe)
+            segs = [g for g in getattr(inter, "geoms", [inter]) if isinstance(g, LineString) and g.length > 0.18]
+            if not segs:
+                continue
+            seg = min(segs, key=lambda g: g.distance(Point(x, y)))
+            c0, c1 = seg.coords[0], seg.coords[-1]
+            if (c0[0] * nx + c0[1] * ny) > (c1[0] * nx + c1[1] * ny):
+                c0, c1 = c1, c0
+            d_neg = max(0.0, (x - float(c0[0])) * nx + (y - float(c0[1])) * ny)
+            d_pos = max(0.0, (float(c1[0]) - x) * nx + (float(c1[1]) - y) * ny)
+            p0_c = (float(c0[0]), float(c0[1]))
+            p1_c = (float(c1[0]), float(c1[1]))
+            if d_neg > side_cap:
+                p0_c = (x - nx * side_cap, y - ny * side_cap)
+            if d_pos > side_cap:
+                p1_c = (x + nx * side_cap, y + ny * side_cap)
+            is_free_tip = (not is_closed) and (
+                (idx_c <= 2 and col["u0"] is None) or (idx_c >= n_xy - 3 and col["u1"] is None)
+            )
+            min_chord_w = 0.20 if is_free_tip else 0.30
+            if _dist(p0_c, p1_c) >= min_chord_w:
+                chords_c.append((p0_c, p1_c))
+
+        if len(chords_c) >= 2:
+            # Outer-arc adaptive subdivision: keep the OUTER curve densely covered on tight bends/spirals
+            max_outer = max(0.26, row_step * 1.45)
+            dense_chords: list[tuple[tuple[float, float], tuple[float, float]]] = [chords_c[0]]
+            for ci_pair in range(len(chords_c) - 1):
+                a0, a1 = chords_c[ci_pair]
+                b0, b1 = chords_c[ci_pair + 1]
+                d_max = max(_dist(a0, b0), _dist(a1, b1))
+                if max_outer < d_max < 4.0:
+                    k = min(3, int(math.ceil(d_max / max_outer)) - 1)
+                    for s_i in range(1, k + 1):
+                        t = s_i / (k + 1)
+                        dense_chords.append(
+                            (
+                                (a0[0] + t * (b0[0] - a0[0]), a0[1] + t * (b0[1] - a0[1])),
+                                (a1[0] + t * (b1[0] - a1[0]), a1[1] + t * (b1[1] - a1[1])),
+                            )
+                        )
+                dense_chords.append((b0, b1))
+
+            # Wilcom Auto Short Stitches on inner curves: shorten every other inner turn to 70% to avoid bunching
+            min_inner_gap = max(0.24, row_step * 0.95)
+            pts_c: list[tuple[float, float]] = []
+            last_r0: tuple[float, float] | None = None
+            last_r1: tuple[float, float] | None = None
+            prev_short_r0 = False
+            prev_short_r1 = False
+            for i, (c0, c1) in enumerate(dense_chords):
+                if i % 2 == 0:
+                    if last_r0 is not None and _dist(c0, last_r0) < min_inner_gap and _dist(c0, c1) >= 1.4 and not prev_short_r0:
+                        pts_c.append((c1[0] + 0.70 * (c0[0] - c1[0]), c1[1] + 0.70 * (c0[1] - c1[1])))
+                        prev_short_r0 = True
+                    else:
+                        pts_c.append(c0)
+                        last_r0 = c0
+                        prev_short_r0 = False
+                else:
+                    if last_r1 is not None and _dist(c1, last_r1) < min_inner_gap and _dist(c0, c1) >= 1.4 and not prev_short_r1:
+                        pts_c.append((c0[0] + 0.70 * (c1[0] - c0[0]), c0[1] + 0.70 * (c1[1] - c0[1])))
+                        prev_short_r1 = True
+                    else:
+                        pts_c.append(c1)
+                        last_r1 = c1
+                        prev_short_r1 = False
+            pts_c.append(dense_chords[-1][1] if len(dense_chords) % 2 == 1 else dense_chords[-1][0])
+
+            # Tapered apex stitch on narrow free ends (leaves, spiral tips, script tails)
+            if not is_closed and col["u0"] is None and _dist(dense_chords[0][0], dense_chords[0][1]) <= 0.9:
+                pts_c.insert(0, ((dense_chords[0][0][0] + dense_chords[0][1][0]) * 0.5, (dense_chords[0][0][1] + dense_chords[0][1][1]) * 0.5))
+            if not is_closed and col["u1"] is None and _dist(dense_chords[-1][0], dense_chords[-1][1]) <= 0.9:
+                pts_c.append(((dense_chords[-1][0][0] + dense_chords[-1][1][0]) * 0.5, (dense_chords[-1][0][1] + dense_chords[-1][1][1]) * 0.5))
+
+            columns.append(pts_c)
+            all_chord_groups.append(dense_chords)
+
+    if columns:
+        # Only fill genuinely huge wide cores (> 8 mm^2 and wider than max satin) with Tatami — NO corner scrap triangles!
+        covered_all = unary_union([_chords_covered_geometry(ch, row_step) for ch in all_chord_groups])
+        residual = poly.difference(covered_all).buffer(-0.15, quad_segs=3).buffer(0.15, quad_segs=3)
+        for rp in _flatten_polys(residual):
+            if rp.area >= 8.0 and _estimate_stroke_width_mm(rp, cache=width_cache) > SATIN_MAX_WIDTH_MM:
+                columns.extend(
+                    _generate_scanline_branches(
+                        rp,
+                        density_mm=max(0.35, row_step * 2.0),
+                        stitch_length_mm=3.8,
+                        angle_deg=_dominant_plumetis_angle(rp),
+                        satin_mode=False,
+                    )
+                )
+        return columns
+    return []
+
+
 def _centerline_satin_branches(
     poly: Polygon,
     row_step: float,
@@ -1355,6 +1846,11 @@ def _centerline_satin_branches(
                 tube_branches.extend(sub_t)
             return tube_branches
 
+    if depth == 0:
+        cols = _decompose_satin_columns(poly, row_step=row_step, pull_comp_mm=pull_comp_mm, width_cache=width_cache)
+        if cols:
+            return cols
+
     work = poly.buffer(min(0.20, pull_comp_mm * 0.5), quad_segs=4, join_style=1) if pull_comp_mm > 0 else poly
     work = unary_union(_flatten_polys(work)) if not work.is_empty else poly
     path = _skeleton_main_path(poly)
@@ -1373,25 +1869,66 @@ def _centerline_satin_branches(
             + [xy[-1]]
         )
 
-    # Extend centerline endpoints slightly on pointed simple leaves so tips close cleanly in one satin column
-    if len(poly.interiors) == 0 and len(xy) >= 3:
-        d0x, d0y = xy[0][0] - xy[1][0], xy[0][1] - xy[1][1]
-        l0 = math.hypot(d0x, d0y)
-        if l0 > 1e-6:
-            cand0 = (xy[0][0] + (d0x / l0) * 0.45, xy[0][1] + (d0y / l0) * 0.45)
-            p0 = Point(cand0)
-            if work.covers(p0) or work.distance(p0) < 0.35:
-                xy.insert(0, cand0)
-        d1x, d1y = xy[-1][0] - xy[-2][0], xy[-1][1] - xy[-2][1]
-        l1 = math.hypot(d1x, d1y)
-        if l1 > 1e-6:
-            cand1 = (xy[-1][0] + (d1x / l1) * 0.45, xy[-1][1] + (d1y / l1) * 0.45)
-            p1 = Point(cand1)
-            if work.covers(p1) or work.distance(p1) < 0.35:
-                xy.append(cand1)
+    # Trim 45-degree Voronoi corner-fork tails at both ends and project straight along stable stem tangent to the edge
+    poly_w = max(0.8, _estimate_stroke_width_mm(poly, cache=width_cache))
+    step_ext = max(0.14, row_step)
+
+    def _clean_and_extend_end(pts_xy: list[tuple[float, float]], is_start: bool) -> list[tuple[float, float]]:
+        if len(pts_xy) < 8:
+            return pts_xy
+        seq = list(reversed(pts_xy)) if is_start else list(pts_xy)
+        n_s = len(seq)
+        back_steps = max(3, min(n_s // 3, int(round((poly_w * 0.55) / step_ext))))
+        ref_steps = min(n_s - 1, back_steps + max(3, int(round(1.0 / step_ext))))
+        if ref_steps <= back_steps:
+            return pts_xy
+        anchor_in = seq[n_s - 1 - ref_steps]
+        anchor_out = seq[n_s - 1 - back_steps]
+        vx, vy = anchor_out[0] - anchor_in[0], anchor_out[1] - anchor_in[1]
+        vl = math.hypot(vx, vy)
+        if vl < 1e-6:
+            return pts_xy
+        ux, uy = vx / vl, vy / vl
+        nx_e, ny_e = -uy, ux
+
+        # Trim forked tail starting at the first bend > 18 deg (dot < 0.951) beyond anchor_out
+        trim_end = n_s
+        start_idx = n_s - 1 - back_steps
+        for k in range(start_idx, n_s - 1):
+            dx_k = seq[k + 1][0] - seq[k][0]
+            dy_k = seq[k + 1][1] - seq[k][1]
+            dl_k = math.hypot(dx_k, dy_k)
+            if dl_k < 1e-6:
+                continue
+            if ((dx_k * ux + dy_k * uy) / dl_k) < 0.85:
+                trim_end = k + 1
+                break
+        seq = seq[:trim_end]
+
+        # Project straight along (ux, uy) in row_step increments until perpendicular probe exits `work`
+        tip = seq[-1]
+        max_ext = poly_w * 0.85 + 0.8
+        probe_half = poly_w * 0.75 + 0.5
+        ext_d = step_ext
+        while ext_d <= max_ext:
+            cx_p = tip[0] + ux * ext_d
+            cy_p = tip[1] + uy * ext_d
+            p_probe = LineString(
+                [(cx_p - nx_e * probe_half, cy_p - ny_e * probe_half), (cx_p + nx_e * probe_half, cy_p + ny_e * probe_half)]
+            )
+            if not work.intersects(p_probe):
+                break
+            seq.append((cx_p, cy_p))
+            ext_d += step_ext
+
+        return list(reversed(seq)) if is_start else seq
+
+    if len(xy) >= 8:
+        xy = _clean_and_extend_end(xy, is_start=True)
+        xy = _clean_and_extend_end(xy, is_start=False)
 
     reach = SATIN_MAX_WIDTH_MM * 0.5 + 1.2
-    chords: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    raw_chords: list[tuple[float, float, float, float, float, float, tuple[float, float], tuple[float, float]]] = []
     for i, (x, y) in enumerate(xy):
         a = xy[max(0, i - 2)]
         b = xy[min(len(xy) - 1, i + 2)]
@@ -1406,13 +1943,33 @@ def _centerline_satin_branches(
         if not segs:
             continue
         seg = min(segs, key=lambda g: g.distance(Point(x, y)))
-        if seg.length > SATIN_MAX_WIDTH_MM + 0.6:
-            # Leave overly wide zones uncovered so residual pass fills them with clean Tatami (no bald spots)
-            continue
         c0, c1 = seg.coords[0], seg.coords[-1]
         if (c0[0] * nx + c0[1] * ny) > (c1[0] * nx + c1[1] * ny):
             c0, c1 = c1, c0
-        chords.append(((float(c0[0]), float(c0[1])), (float(c1[0]), float(c1[1]))))
+        d_neg = max(0.0, (x - float(c0[0])) * nx + (y - float(c0[1])) * ny)
+        d_pos = max(0.0, (float(c1[0]) - x) * nx + (float(c1[1]) - y) * ny)
+        raw_chords.append((x, y, nx, ny, d_neg, d_pos, (float(c0[0]), float(c0[1])), (float(c1[0]), float(c1[1]))))
+
+    if len(raw_chords) < 2:
+        return []
+
+    # Robust local half-width clamps unilateral T-junction spikes (e.g. crossbars on a, d, f, h)
+    half_samples = sorted(min(rc[4], rc[5]) for rc in raw_chords)
+    med_half = half_samples[len(half_samples) // 2]
+    half_limit = max(0.8, min(SATIN_MAX_WIDTH_MM * 0.5 + 0.3, med_half * 1.48 + 0.25))
+
+    chords: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for x, y, nx, ny, d_neg, d_pos, c0, c1 in raw_chords:
+        if d_neg > half_limit and d_pos <= half_limit * 1.25:
+            c0 = (x - nx * half_limit, y - ny * half_limit)
+            d_neg = half_limit
+        elif d_pos > half_limit and d_neg <= half_limit * 1.25:
+            c1 = (x + nx * half_limit, y + ny * half_limit)
+            d_pos = half_limit
+        if (d_neg + d_pos) > SATIN_MAX_WIDTH_MM + 0.6:
+            # Leave overly wide zones uncovered so residual pass fills them cleanly
+            continue
+        chords.append((c0, c1))
 
     if len(chords) < 2:
         return []
@@ -1422,13 +1979,22 @@ def _centerline_satin_branches(
     pts.append(chords[-1][1] if len(chords) % 2 == 1 else chords[-1][0])
     branches: list[list[tuple[float, float]]] = [pts]
 
-    # Fast coverage subtraction + fill residual tips/branches down to 0.35 mm^2 so no bald fabric gaps remain
-    covered = _chords_covered_geometry(chords, row_step)
+    # Fast coverage subtraction + fill genuine residual branches (skip tiny corner slivers on depth 0)
+    covered = _chords_covered_geometry(chords, row_step).buffer(0.04, quad_segs=2, join_style=2)
     residual = poly.difference(covered).buffer(-0.08, quad_segs=3).buffer(0.08, quad_segs=3)
     for rp in _flatten_polys(residual):
         if rp.area < 0.35:
             continue
         rp_w = _estimate_stroke_width_mm(rp, cache=width_cache)
+        if depth == 0 and rp.area < 0.75 and rp_w < 0.9:
+            continue
+        rp_rect = rp.minimum_rotated_rectangle
+        rc = list(rp_rect.exterior.coords)
+        if len(rc) >= 4:
+            e1, e2 = _dist(rc[0], rc[1]), _dist(rc[1], rc[2])
+            rp_elongated = max(e1, e2) >= 2.2 * max(0.1, min(e1, e2))
+        else:
+            rp_elongated = False
         sub: list[list[tuple[float, float]]] = []
         if rp_w > SATIN_MAX_WIDTH_MM:
             sub = _generate_scanline_branches(
@@ -1438,7 +2004,7 @@ def _centerline_satin_branches(
                 angle_deg=_dominant_plumetis_angle(rp),
                 satin_mode=False,
             )
-        elif depth < 2 and rp.area >= 2.5:
+        elif depth < 2 and rp.area >= 4.5 and rp_elongated:
             sub = _centerline_satin_branches(rp, row_step, 0.0, depth + 1, width_cache=width_cache)
         if not sub:
             sub = _generate_scanline_branches(
@@ -1456,10 +2022,27 @@ def _generate_plumetis_branches(
     directional: bool = False,
     fine_satin: bool = False,
     width_cache: dict[Any, float] | None = None,
+    forced_angle_deg: float | None = None,
 ) -> list[list[tuple[float, float]]]:
     """Generate 360-degree radial Plumetis for true concentric rings or stem-aware 2-axis Plumetis for letters."""
     # Alternating zig-zag steps advance both rails by 2*satin_density -> 0.50*density_mm gives exact Wilcom spacing
-    satin_density = max(0.22, density_mm * 0.60) if fine_satin else max(0.16, density_mm * 0.50)
+    satin_density = max(0.14, density_mm * 0.52) if fine_satin else max(0.14, density_mm * 0.50)
+
+    if forced_angle_deg is not None:
+        comp_polys = _apply_pull_compensation(poly, pull_comp_mm=pull_comp_mm, angle_deg=forced_angle_deg)
+        forced_branches: list[list[tuple[float, float]]] = []
+        for cp in comp_polys:
+            forced_branches.extend(
+                _generate_scanline_branches(
+                    cp,
+                    density_mm=max(0.14, satin_density),
+                    stitch_length_mm=stitch_length_mm,
+                    angle_deg=forced_angle_deg,
+                    satin_mode=True,
+                )
+            )
+        if forced_branches:
+            return forced_branches
 
     # Case A: True concentric hollow ring / monogram frame (e.g., 'O', circle, diamond, shield)
     if _is_true_concentric_ring(poly):
@@ -1470,7 +2053,7 @@ def _generate_plumetis_branches(
     # Case A2: artwork strokes -> centerline-following perpendicular satin
     if directional:
         directional_blocks = _centerline_satin_branches(
-            poly, max(0.16, satin_density), pull_comp_mm, width_cache=width_cache
+            poly, max(0.10, satin_density), pull_comp_mm, width_cache=width_cache
         )
         if directional_blocks:
             return directional_blocks
@@ -1572,7 +2155,7 @@ def _travel_path_inside_polygon(
     direct = LineString([p_from, p_to])
     # Allow short in-polygon bridges (<= 8.0 mm, strictly inside poly & never crossing holes) or hidden underlay travel
     # so adjacent Tatami strips don't trigger dozens of unnecessary TRIMs while still preventing long diagonal scars.
-    if (d <= 8.0 or allow_direct) and guard.covers(direct):
+    if (d <= 1.8 or allow_direct) and guard.covers(direct):
         n_steps = max(1, int(math.ceil(d / 2.2)))
         return [
             (p_from[0] + (p_to[0] - p_from[0]) * (k / n_steps), p_from[1] + (p_to[1] - p_from[1]) * (k / n_steps))
@@ -2163,7 +2746,7 @@ def generate_stitch_plan(
     analysis_result: dict[str, Any],
     active_color_ids: list[str] | None = None,
     hoop_id: str = "140x200",
-    density_mm: float = 0.36,
+    density_mm: float = 0.32,
     stitch_length_mm: float = 3.8,
     pull_comp_mm: float = 0.30,
     angle_deg: float = 45.0,
@@ -2178,8 +2761,12 @@ def generate_stitch_plan(
     min_area_mm2: float = 0.6,
     layer_overrides: list[dict[str, Any]] | None = None,
     object_overrides: list[dict[str, Any]] | None = None,
+    design_offset_x_mm: float = 0.0,
+    design_offset_y_mm: float = 0.0,
 ) -> dict[str, Any]:
     """Run full professional digitizing pipeline with optional per-layer & per-object Wilcom overrides."""
+    design_offset_x_mm = max(-150.0, min(150.0, float(design_offset_x_mm)))
+    design_offset_y_mm = max(-150.0, min(150.0, float(design_offset_y_mm)))
     width_cache: dict[Any, float] = {}
     density_mm = max(0.18, min(1.20, float(density_mm)))
     stitch_length_mm = max(1.8, min(6.5, float(stitch_length_mm)))
@@ -2225,6 +2812,8 @@ def generate_stitch_plan(
                 copy_lyr["_override_angle"] = float(ov_ang) % 180.0 if ov_ang is not None else None
                 ov_ord = ov.get("order")
                 copy_lyr["_override_order"] = int(ov_ord) if ov_ord is not None else None
+                copy_lyr["_offset_x_mm"] = max(-150.0, min(150.0, float(ov.get("offset_x_mm") or 0.0)))
+                copy_lyr["_offset_y_mm"] = max(-150.0, min(150.0, float(ov.get("offset_y_mm") or 0.0)))
                 selected_layers.append(copy_lyr)
             elif lyr.get("active", True):
                 selected_layers.append({**lyr, "polygons": list(lyr["polygons"])})
@@ -2243,6 +2832,8 @@ def generate_stitch_plan(
             lyr.get("_override_mode") not in (None, "auto")
             or lyr.get("_override_angle") is not None
             or lyr.get("_override_order") is not None
+            or abs(float(lyr.get("_offset_x_mm") or 0.0)) > 1e-4
+            or abs(float(lyr.get("_offset_y_mm") or 0.0)) > 1e-4
         )
 
     merged_layers: list[dict[str, Any]] = []
@@ -2339,7 +2930,7 @@ def generate_stitch_plan(
                 for jp in j_polys:
                     if hu.intersects(jp):
                         inter_area += hu.intersection(jp).area
-                if inter_area >= 12.0 or (inter_area / j_area) >= 0.08:
+                if (inter_area / j_area) >= 0.15 or (inter_area >= 12.0 and (inter_area / j_area) >= 0.05):
                     enclosed_by_count[j] += 1
 
         # Promote enclosing backgrounds into tier 0 so motifs inside their holes always follow them
@@ -2418,6 +3009,46 @@ def generate_stitch_plan(
             if valid_last:
                 outline_trap_zone = unary_union(valid_last)
 
+    # Precompute upper solid overlay footprints per layer for Wilcom Remove Overlaps (keep 0.60 mm underlap)
+    solid_layer_unions: list[Any] = []
+    for j, lyr_j in enumerate(selected_layers):
+        ov_m = lyr_j.get("_override_mode")
+        eff_m = str(ov_m) if (ov_m in valid_layer_modes and ov_m != "auto") else (
+            global_stitch_mode if global_stitch_mode != "auto" else lyr_j.get("stitch_mode", "auto")
+        )
+        is_last_ow = (
+            j == len(selected_layers) - 1
+            and _luminance(lyr_j) < 85.0
+            and _layer_is_outline_web(lyr_j)
+            and ov_m not in ("tatami", "plumetis")
+            and global_stitch_mode not in ("tatami", "plumetis")
+        )
+        if eff_m in ("run", "triple_run") or is_last_ow:
+            solid_layer_unions.append(None)
+            continue
+        lx_j = float(lyr_j.get("_offset_x_mm") or 0.0)
+        ly_j = float(lyr_j.get("_offset_y_mm") or 0.0)
+        j_polys: list[Polygon] = []
+        for op in lyr_j.get("polygons", []):
+            sg = scale(op, xfact=sx, yfact=sy, origin=scale_origin) if (abs(sx - 1.0) > 1e-4 or abs(sy - 1.0) > 1e-4) else op
+            if abs(lx_j) > 1e-4 or abs(ly_j) > 1e-4:
+                sg = translate(sg, xoff=lx_j, yoff=ly_j)
+            if not sg.is_valid:
+                sg = make_valid(sg)
+            j_polys.extend([q for q in _flatten_polys(sg) if q.area > 0])
+        solid_layer_unions.append(unary_union(j_polys) if j_polys else None)
+
+    upper_overlay_zones: list[Any] = []
+    for i_uz in range(len(selected_layers)):
+        above = [u for u in solid_layer_unions[i_uz + 1 :] if u is not None and not u.is_empty]
+        if above:
+            er = unary_union(above).buffer(-0.60, quad_segs=3, join_style=2)
+            if not er.is_empty and not er.is_valid:
+                er = make_valid(er)
+            upper_overlay_zones.append(er if not er.is_empty else None)
+        else:
+            upper_overlay_zones.append(None)
+
     for color_idx, layer in enumerate(selected_layers):
         ov_mode = layer.get("_override_mode")
         if ov_mode in valid_layer_modes and ov_mode != "auto":
@@ -2449,19 +3080,25 @@ def generate_stitch_plan(
             else:
                 scaled_polys.append(orig_poly)
 
-        if (
+        lx_off = float(layer.get("_offset_x_mm") or 0.0)
+        ly_off = float(layer.get("_offset_y_mm") or 0.0)
+        if abs(lx_off) > 1e-4 or abs(ly_off) > 1e-4:
+            scaled_polys = [translate(p, xoff=lx_off, yoff=ly_off) for p in scaled_polys]
+
+        layer_was_outline_trapped = (
             not is_text_source
             and not is_run_layer
             and not is_last_dark_outline
             and outline_trap_zone is not None
             and not outline_trap_zone.is_empty
-        ):
+        )
+        if layer_was_outline_trapped:
             trapped_scaled: list[Polygon] = []
             for p in scaled_polys:
                 pv = p if p.is_valid else make_valid(p)
                 sw0 = _estimate_stroke_width_mm(pv, cache=width_cache)
                 if not _is_thin_outline_web(pv, sw0):
-                    ext_trap = pv.buffer(0.22, quad_segs=3, join_style=2).intersection(outline_trap_zone)
+                    ext_trap = pv.buffer(0.18, quad_segs=3, join_style=2).intersection(outline_trap_zone)
                     if not ext_trap.is_empty:
                         merged_p = unary_union([pv, ext_trap])
                         if not merged_p.is_valid:
@@ -2491,6 +3128,7 @@ def generate_stitch_plan(
             and scaled_polys
             and not is_last_dark_outline
             and not is_run_layer
+            and not is_text_source
         ):
             min_keep = min(0.3, min_area_mm2) if is_text_source else min_area_mm2
             sewn_inner = sewn_union.buffer(-0.30, quad_segs=3, join_style=2)
@@ -2680,7 +3318,10 @@ def generate_stitch_plan(
                             u_blks = _generate_plumetis_underlay(raw_poly)
                     else:
                         u_blks = []
-                    if o_ov and o_ov.get("pull_comp_mm") is not None:
+                    has_manual_pull = bool(o_ov and o_ov.get("pull_comp_mm") is not None)
+                    has_manual_density = bool(o_ov and o_ov.get("density_mm") is not None)
+                    has_manual_angle = bool(o_ov and o_ov.get("angle_deg") is not None)
+                    if has_manual_pull:
                         eff_density = obj_density
                         eff_pull = obj_pull
                     elif stroke_w < 1.2:
@@ -2693,6 +3334,12 @@ def generate_stitch_plan(
                     else:
                         eff_density = obj_density
                         eff_pull = min(0.30, max(0.20, obj_pull)) if obj_pull > 0.0 else 0.0
+                    if has_manual_density:
+                        eff_density = obj_density
+                    if has_manual_pull:
+                        eff_pull = obj_pull
+                    if layer_was_outline_trapped and not has_manual_pull:
+                        eff_pull = min(0.12, eff_pull)
                     f_blks = _generate_plumetis_branches(
                         raw_poly,
                         density_mm=eff_density,
@@ -2701,6 +3348,7 @@ def generate_stitch_plan(
                         directional=DIRECTIONAL_SATIN_ENABLED,
                         fine_satin=(stroke_w < 1.8),
                         width_cache=width_cache,
+                        forced_angle_deg=(obj_angle if has_manual_angle else None),
                     )
                     c_blks = (
                         _generate_contour_blocks(
@@ -2741,6 +3389,36 @@ def generate_stitch_plan(
                             obj_stitch_type = "triple_run"
                             unit_added = True
                 else:
+                    # Remove Overlaps: punch upper solid layers out of lower Tatami (keeping 0.60 mm underlap)
+                    tatami_targets = [raw_poly]
+                    uz = upper_overlay_zones[color_idx]
+                    if not is_text_source and uz is not None and not uz.is_empty:
+                        ko_t = raw_poly.difference(uz)
+                        if not ko_t.is_empty:
+                            if not ko_t.is_valid:
+                                ko_t = make_valid(ko_t)
+                            ko_t = ko_t.buffer(-0.10, quad_segs=2, join_style=2).buffer(0.10, quad_segs=2, join_style=2)
+                            if not ko_t.is_valid:
+                                ko_t = make_valid(ko_t)
+                        if ko_t.is_empty:
+                            tatami_targets = []
+                        elif ko_t.area < raw_poly.area - 0.5:
+                            tatami_targets = [q for q in _flatten_polys(ko_t) if q.area >= min_area_mm2]
+                    if not tatami_targets:
+                        continue
+
+                    # Smart Auto-Angle for elongated Tatami shapes (petals, sails, long panels)
+                    tatami_angle = obj_angle
+                    if ov_angle is None and not (o_ov and o_ov.get("angle_deg") is not None) and raw_poly.area >= 12.0:
+                        rect_t = raw_poly.minimum_rotated_rectangle
+                        rc_t = list(rect_t.exterior.coords)
+                        if len(rc_t) >= 4:
+                            d1_t = _dist(rc_t[0], rc_t[1])
+                            d2_t = _dist(rc_t[1], rc_t[2])
+                            if max(d1_t, d2_t) >= 2.2 * max(0.1, min(d1_t, d2_t)):
+                                a_t, b_t = (rc_t[0], rc_t[1]) if d1_t >= d2_t else (rc_t[1], rc_t[2])
+                                tatami_angle = math.degrees(math.atan2(b_t[1] - a_t[1], b_t[0] - a_t[0])) % 180.0
+
                     layer_used_tatami = True
                     if o_ov and o_ov.get("pull_comp_mm") is not None:
                         tatami_pull = obj_pull
@@ -2750,47 +3428,48 @@ def generate_stitch_plan(
                             if obj_pull > 0.0
                             else 0.0
                         )
-                    # Close tiny pinholes only on genuine solid Tatami fills (NEVER on dark outlines or thin webs)
-                    if not is_text_source and not is_last_dark_outline and stroke_w >= 2.5:
-                        tatami_base = _close_small_tatami_holes(raw_poly, width_cache=width_cache)
-                    else:
-                        tatami_base = raw_poly
-                    comp_polys = _apply_pull_compensation(
-                        tatami_base,
-                        pull_comp_mm=tatami_pull,
-                        angle_deg=obj_angle,
-                    )
-                    for poly in comp_polys:
-                        u_blks = _generate_underlay_blocks(poly, angle_deg=obj_angle) if obj_underlay else []
-                        f_blks = _generate_scanline_branches(
-                            poly,
-                            density_mm=obj_density,
-                            stitch_length_mm=stitch_length_mm,
-                            angle_deg=obj_angle,
+                    for t_src in tatami_targets:
+                        # Close tiny pinholes only on genuine solid Tatami fills (NEVER on dark outlines or thin webs)
+                        if not is_text_source and not is_last_dark_outline and stroke_w >= 2.5:
+                            tatami_base = _close_small_tatami_holes(t_src, width_cache=width_cache)
+                        else:
+                            tatami_base = t_src
+                        comp_polys = _apply_pull_compensation(
+                            tatami_base,
+                            pull_comp_mm=tatami_pull,
+                            angle_deg=tatami_angle,
                         )
-                        c_blks = (
-                            _generate_contour_blocks(
+                        for poly in comp_polys:
+                            u_blks = _generate_underlay_blocks(poly, angle_deg=tatami_angle) if obj_underlay else []
+                            f_blks = _generate_scanline_branches(
                                 poly,
-                                contour_type=contour_type,
-                                satin_width_mm=satin_width_mm,
                                 density_mm=obj_density,
+                                stitch_length_mm=stitch_length_mm,
+                                angle_deg=tatami_angle,
                             )
-                            if add_contour
-                            else []
-                        )
-                        if f_blks or c_blks:
-                            polygon_units.append(
-                                {
-                                    "poly": poly,
-                                    "underlay": u_blks,
-                                    "tatami": f_blks,
-                                    "satin": [],
-                                    "run": [],
-                                    "contour": c_blks,
-                                }
+                            c_blks = (
+                                _generate_contour_blocks(
+                                    poly,
+                                    contour_type=contour_type,
+                                    satin_width_mm=satin_width_mm,
+                                    density_mm=obj_density,
+                                )
+                                if add_contour
+                                else []
                             )
-                            obj_stitch_type = "tatami"
-                            unit_added = True
+                            if f_blks or c_blks:
+                                polygon_units.append(
+                                    {
+                                        "poly": poly,
+                                        "underlay": u_blks,
+                                        "tatami": f_blks,
+                                        "satin": [],
+                                        "run": [],
+                                        "contour": c_blks,
+                                    }
+                                )
+                                obj_stitch_type = "tatami"
+                                unit_added = True
 
             if unit_added and obj_stitch_type is not None:
                 ext_simp = raw_poly.exterior.simplify(0.25, preserve_topology=False)
@@ -2924,14 +3603,14 @@ def generate_stitch_plan(
 
     all_commands.append({"x": cur_pos[0], "y": cur_pos[1], "cmd": "END", "color_idx": max(0, len(threads_meta) - 1)})
 
-    # Center entire sewn design bounding box strictly at (0.0, 0.0)
+    # Center design at (0, 0) shifted by requested (design_offset_x_mm, design_offset_y_mm)
     stitch_only_pts = [c for c in all_commands if c["cmd"] == "STITCH"]
     xs = [c["x"] for c in stitch_only_pts]
     ys = [c["y"] for c in stitch_only_pts]
     min_x, max_x = min(xs), max(xs)
     min_y, max_y = min(ys), max(ys)
-    cx = (min_x + max_x) * 0.5
-    cy = (min_y + max_y) * 0.5
+    cx = (min_x + max_x) * 0.5 - design_offset_x_mm
+    cy = (min_y + max_y) * 0.5 - design_offset_y_mm
 
     for c in all_commands:
         c["x"] = round(c["x"] - cx, 3)
@@ -3002,6 +3681,12 @@ def generate_stitch_plan(
 
     design_width_mm = round(max_x - min_x, 2)
     design_height_mm = round(max_y - min_y, 2)
+    pos_min_x = round(min_x - cx, 2)
+    pos_max_x = round(max_x - cx, 2)
+    pos_min_y = round(min_y - cy, 2)
+    pos_max_y = round(max_y - cy, 2)
+    pos_center_x = round((pos_min_x + pos_max_x) * 0.5, 2)
+    pos_center_y = round((pos_min_y + pos_max_y) * 0.5, 2)
 
     total_stitches = sum(1 for c in all_commands if c["cmd"] == "STITCH")
     # Count logical jumps (a long jump is split in <=7 mm machine segments, but it is one movement)
@@ -3012,9 +3697,13 @@ def generate_stitch_plan(
     )
     trim_count = sum(1 for c in all_commands if c["cmd"] == "TRIM")
     color_changes = max(0, len(threads_meta) - 1)
+    half_hoop_w = hoop["width_mm"] * 0.5 + 1e-6
+    half_hoop_h = hoop["height_mm"] * 0.5 + 1e-6
     fits_hoop = (
-        design_width_mm <= hoop["width_mm"] + 1e-6
-        and design_height_mm <= hoop["height_mm"] + 1e-6
+        pos_min_x >= -half_hoop_w
+        and pos_max_x <= half_hoop_w
+        and pos_min_y >= -half_hoop_h
+        and pos_max_y <= half_hoop_h
     )
 
     # Estimated time at ~600 stitches/min + 12s per thread change + ~7s per trim cut + ~0.6s per silent jump
@@ -3033,13 +3722,13 @@ def generate_stitch_plan(
         "run_blocks_count": total_run_blocks,
         "width_mm": design_width_mm,
         "height_mm": design_height_mm,
-        "center_x_mm": 0.0,
-        "center_y_mm": 0.0,
+        "center_x_mm": pos_center_x,
+        "center_y_mm": pos_center_y,
         "bbox_mm": {
-            "min_x": round(-design_width_mm * 0.5, 2),
-            "min_y": round(-design_height_mm * 0.5, 2),
-            "max_x": round(design_width_mm * 0.5, 2),
-            "max_y": round(design_height_mm * 0.5, 2),
+            "min_x": pos_min_x,
+            "min_y": pos_min_y,
+            "max_x": pos_max_x,
+            "max_y": pos_max_y,
         },
         "fits_hoop": fits_hoop,
         "estimated_seconds": est_seconds,

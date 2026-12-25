@@ -135,9 +135,9 @@
         <div class="slider-group">
           <div class="slider-label">
             <label for="sliderDensity">Densidad puntada (mm)</label>
-            <span class="val-pill" id="valDensity">0.36 mm</span>
+            <span class="val-pill" id="valDensity">0.32 mm</span>
           </div>
-          <input type="range" id="sliderDensity" min="0.20" max="0.80" step="0.01" value="0.36" />
+          <input type="range" id="sliderDensity" min="0.20" max="0.80" step="0.01" value="0.32" />
         </div>
 
         <div class="slider-group">
@@ -356,9 +356,11 @@
           <button type="button" id="btnZoomIn" class="tool-btn" title="Acercar">+</button>
           <button type="button" id="btnResetView" class="tool-btn" title="Centrar vista">Centrar</button>
           <span class="toolbar-sep"></span>
+          <button type="button" id="btnMoveDesign" class="tool-btn tool-btn-move" disabled title="Arrastra el diseño completo o una sola capa (como texto) por todo el aro">✋ Mover</button>
           <button type="button" id="btnEditObjects" class="tool-btn tool-btn-edit" disabled title="Haz clic en cualquier pieza del lienzo para cambiar su puntada, ángulo, grosor o eliminarla">✏️ Editar piezas</button>
           <button type="button" id="btnBoxErase" class="tool-btn tool-btn-erase" disabled title="Arrastra un rectángulo para borrar todas las piezas de esa zona (ideal para micro-textos)">📦 Borrar zona</button>
           <button type="button" id="btnAdvisor" class="tool-btn tool-btn-advisor active" disabled title="Mostrar/ocultar consejos y bocadillos automáticos sobre el diseño">💬 Asistente <span id="advisorBadge" class="advisor-badge hidden">0</span></button>
+          <button type="button" id="btnManualGuide" class="tool-btn tool-btn-guide" title="Guía paso a paso para combinar automático + edición manual">📖 Guía manual</button>
           <button type="button" id="btnUndoEdit" class="tool-btn hidden" title="Deshacer último cambio manual (Ctrl+Z)">↩️</button>
           <button type="button" id="btnResetEdits" class="tool-btn hidden" title="Restablecer todas las ediciones manuales de piezas">Restablecer</button>
         </div>
@@ -400,6 +402,18 @@
           </div>
         </div>
 
+        <!-- Floating Move Mode Bar -->
+        <div id="moveModeBar" class="move-mode-bar hidden" role="toolbar" aria-label="Mover por el aro">
+          <div class="move-scope-group">
+            <button type="button" id="btnMoveAll" class="move-scope-btn active" title="Mover todo el diseño">Todo</button>
+            <button type="button" id="btnMoveLayer" class="move-scope-btn" title="Mover solo la capa/texto que arrastres">Solo capa</button>
+          </div>
+          <label class="move-coord">X <input type="number" id="inputMoveX" step="1" min="-150" max="150" value="0" /> mm</label>
+          <label class="move-coord">Y <input type="number" id="inputMoveY" step="1" min="-150" max="150" value="0" /> mm</label>
+          <button type="button" id="btnMoveCenter" class="btn-pi-reset" title="Centrar el diseño en (0, 0)">Centrar</button>
+          <button type="button" id="btnMoveClose" class="pi-close" title="Salir de modo Mover">×</button>
+        </div>
+
         <!-- Floating Piece Inspector (per-object Wilcom control) -->
         <div id="pieceInspector" class="piece-inspector hidden" role="dialog" aria-label="Editor de pieza">
           <div class="pi-header">
@@ -437,8 +451,9 @@
               <label for="piDensity">Densidad</label>
               <select id="piDensity">
                 <option value="">Auto</option>
+                <option value="0.22">0.22 mm (máxima)</option>
                 <option value="0.28">0.28 mm (alta)</option>
-                <option value="0.36">0.36 mm (normal)</option>
+                <option value="0.32">0.32 mm (normal)</option>
                 <option value="0.45">0.45 mm (ligera)</option>
               </select>
             </div>
@@ -483,6 +498,72 @@
           <div class="ab-nav">
             <button type="button" id="btnAbPrev" class="ab-nav-btn">← Anterior</button>
             <button type="button" id="btnAbNext" class="ab-nav-btn">Siguiente →</button>
+          </div>
+        </div>
+
+        <!-- Floating Hybrid Manual Guide Panel -->
+        <div id="manualGuidePanel" class="manual-guide-panel hidden" role="dialog" aria-label="Guía de edición manual">
+          <div class="mg-header">
+            <h3>📖 Modo Híbrido: Automático → Manual</h3>
+            <button type="button" id="btnMgClose" class="pi-close" title="Cerrar guía (Esc)">×</button>
+          </div>
+          <p class="mg-intro">
+            En logos complejos (como <em>Los Siete Colores</em> o escudos pequeños), lo que da acabado profesional es combinar la <strong>base automática</strong> con <strong>retocado manual rápido</strong>: borrar texto raster feo, añadir texto vectorial nítido y ajustar piezas sueltas.
+          </p>
+          <div class="mg-steps">
+            <div class="mg-step">
+              <span class="mg-num">1</span>
+              <div class="mg-body">
+                <strong>Base automática y comparación</strong>
+                <p>Sube la imagen, fija el tamaño real y activa <em>Imagen base</em> (sin TrueView 3D) para calcar con exactitud.</p>
+                <button type="button" class="mg-action-btn" data-guide-action="source_bg">👁️ Ver imagen base</button>
+              </div>
+            </div>
+            <div class="mg-step">
+              <span class="mg-num">2</span>
+              <div class="mg-body">
+                <strong>Limpia basura y texto raster feo</strong>
+                <p>Arrastra un rectángulo sobre letras pequeñas borrosas o manchas sueltas. Con <code>Ctrl+Z</code> deshaces al instante.</p>
+                <button type="button" class="mg-action-btn" data-guide-action="box_erase">📦 Activar Borrar zona</button>
+              </div>
+            </div>
+            <div class="mg-step">
+              <span class="mg-num">3</span>
+              <div class="mg-body">
+                <strong>Reemplaza con texto vectorial nítido</strong>
+                <p>En <strong>Texto / Monogramas</strong> (izquierda), elige fuente, altura y disposición (<em>Arco Superior</em> o <em>Lineal Horizontal</em>) y pulsa <strong>Añadir al Diseño</strong>.</p>
+                <button type="button" class="mg-action-btn" data-guide-action="scroll_text">🔤 Ir a Texto / Monogramas</button>
+              </div>
+            </div>
+            <div class="mg-step">
+              <span class="mg-num">4</span>
+              <div class="mg-body">
+                <strong>Coloca cada texto/capa en su sitio</strong>
+                <p>Activa <em>Mover</em> en modo <strong>Solo capa</strong> y arrastra el texto justo encima de la imagen base (o ajústalo en <code>X / Y mm</code>).</p>
+                <button type="button" class="mg-action-btn" data-guide-action="move_layer">✋ Mover solo capa</button>
+              </div>
+            </div>
+            <div class="mg-step">
+              <span class="mg-num">5</span>
+              <div class="mg-body">
+                <strong>Afina piezas concretas a mano</strong>
+                <p>Haz clic en cualquier pieza para cambiar entre <em>Plumetís / Tatami / Pespunte</em>, girar ángulo, densidad o borrar motas (como un punto blanco en una <code>O</code>).</p>
+                <button type="button" class="mg-action-btn" data-guide-action="edit_pieces">✏️ Activar Editar piezas</button>
+              </div>
+            </div>
+            <div class="mg-step">
+              <span class="mg-num">6</span>
+              <div class="mg-body">
+                <strong>Orden de colores y simulación</strong>
+                <p>En <strong>Secuencia de Hilos</strong> (derecha) ordena con <code>↑ / ↓</code> (fondos primero, textos y contornos al final) y simula antes de exportar <code>.JPX</code>.</p>
+                <button type="button" class="mg-action-btn" data-guide-action="simulate">▶ Simular puntadas</button>
+              </div>
+            </div>
+          </div>
+          <div class="mg-shortcuts">
+            <span><kbd>Ctrl+Z</kbd> Deshacer</span>
+            <span><kbd>Supr</kbd> Borrar pieza</span>
+            <span><kbd>Esc</kbd> Salir de modo</span>
           </div>
         </div>
       </div>

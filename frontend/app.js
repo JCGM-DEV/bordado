@@ -57,7 +57,11 @@
     trueView: false,
     fabricBg: "linen",
     textAlign: "center",
-    editMode: "none", // "none" | "pick" | "box_erase"
+    editMode: "none", // "none" | "move" | "pick" | "box_erase"
+    moveScope: "all", // "all" | "layer"
+    designOffsetX: 0.0,
+    designOffsetY: 0.0,
+    moveDrag: { active: false, scope: "all", layerId: null, colorIdx: -1, startX: 0, startY: 0, dxMm: 0, dyMm: 0 },
     selectedObjectId: null,
     hoveredObjectId: null,
     objectOverrides: {},
@@ -149,10 +153,22 @@
   const chkShowJumps = document.getElementById("chkShowJumps");
   const chkShowSourceBg = document.getElementById("chkShowSourceBg");
 
+  const btnMoveDesign = document.getElementById("btnMoveDesign");
+  const moveModeBar = document.getElementById("moveModeBar");
+  const btnMoveAll = document.getElementById("btnMoveAll");
+  const btnMoveLayer = document.getElementById("btnMoveLayer");
+  const inputMoveX = document.getElementById("inputMoveX");
+  const inputMoveY = document.getElementById("inputMoveY");
+  const btnMoveCenter = document.getElementById("btnMoveCenter");
+  const btnMoveClose = document.getElementById("btnMoveClose");
+
   const btnEditObjects = document.getElementById("btnEditObjects");
   const btnBoxErase = document.getElementById("btnBoxErase");
   const btnAdvisor = document.getElementById("btnAdvisor");
   const advisorBadge = document.getElementById("advisorBadge");
+  const btnManualGuide = document.getElementById("btnManualGuide");
+  const manualGuidePanel = document.getElementById("manualGuidePanel");
+  const btnMgClose = document.getElementById("btnMgClose");
   const btnUndoEdit = document.getElementById("btnUndoEdit");
   const btnResetEdits = document.getElementById("btnResetEdits");
 
@@ -292,6 +308,8 @@
       stitch_mode: lc.stitch_mode || "auto",
       angle_deg: lc.angle_deg === null || lc.angle_deg === undefined ? null : Number(lc.angle_deg),
       thread_code: lc.thread_code || (lc.thread && lc.thread.code) || null,
+      offset_x_mm: Number(lc.offset_x_mm || 0),
+      offset_y_mm: Number(lc.offset_y_mm || 0),
     }));
   }
 
@@ -304,6 +322,8 @@
         active: c.active !== false,
         stitch_mode: "auto",
         angle_deg: null,
+        offset_x_mm: 0,
+        offset_y_mm: 0,
         thread_code: c.thread.code,
         thread: { ...c.thread },
         area_mm2: c.area_mm2,
@@ -624,6 +644,8 @@
       active_color_ids: activeIds,
       layer_overrides: buildLayerOverridesPayload(),
       object_overrides: buildObjectOverridesPayload(),
+      design_offset_x_mm: Number(state.designOffsetX || 0),
+      design_offset_y_mm: Number(state.designOffsetY || 0),
     };
 
     try {
@@ -704,7 +726,11 @@
 
       state.sessionId = data.session_id;
       state.filename = data.filename;
-      if (compositionMode === "replace") resetManualEditsState();
+      if (compositionMode === "replace") {
+        resetManualEditsState();
+        state.designOffsetX = parseFloat(inputTextOffsetX.value) || 0;
+        state.designOffsetY = parseFloat(inputTextOffsetY.value) || 0;
+      }
       const st = data.stitch_plan.stats;
       state.aspectRatio = st.height_mm / Math.max(0.1, st.width_mm);
       state.baseWidthMm = st.width_mm;
@@ -802,21 +828,18 @@
     const rCnt = st.run_blocks_count || 0;
     statStitchTypes.textContent = `${tCnt} Tatami · ${sCnt} Plumetís · ${rCnt} Pespunte`;
 
-    // Sync exact resulting physical dimensions to inputs
-    inputWidthMm.value = st.width_mm.toFixed(1);
-    inputHeightMm.value = st.height_mm.toFixed(1);
-    state.aspectRatio = st.height_mm / Math.max(0.1, st.width_mm);
-    syncScaleSliderFromWidth();
-
     updateHoopValidationBanner();
     renderThreadSequence(threads);
 
     btnExportJpx.disabled = false;
     btnExportJef.disabled = false;
     btnAppendText.disabled = false;
+    btnMoveDesign.disabled = false;
     btnEditObjects.disabled = false;
     btnBoxErase.disabled = false;
     btnAdvisor.disabled = false;
+    inputMoveX.value = Number(state.designOffsetX || 0).toFixed(1);
+    inputMoveY.value = Number(state.designOffsetY || 0).toFixed(1);
 
     // Validate selected object and advisor index against fresh plan
     const objs = plan.objects || [];
@@ -852,13 +875,19 @@
     }
 
     const st = state.stitchPlan.stats;
-    const fits = st.width_mm <= hoop.width_mm + 1e-6 && st.height_mm <= hoop.height_mm + 1e-6;
+    const bb = st.bbox_mm || { min_x: -st.width_mm * 0.5, min_y: -st.height_mm * 0.5, max_x: st.width_mm * 0.5, max_y: st.height_mm * 0.5 };
+    const halfW = hoop.width_mm * 0.5 + 1e-6;
+    const halfH = hoop.height_mm * 0.5 + 1e-6;
+    const fits = bb.min_x >= -halfW && bb.max_x <= halfW && bb.min_y >= -halfH && bb.max_y <= halfH;
+    const cx = Number(st.center_x_mm || 0);
+    const cy = Number(st.center_y_mm || 0);
     if (fits) {
       hoopAlert.className = "hoop-badge hoop-ok";
-      hoopAlert.textContent = `✓ Dentro del bastidor ${hoop.width_mm} × ${hoop.height_mm} mm (centrado en 0, 0)`;
+      const posTxt = Math.abs(cx) < 0.1 && Math.abs(cy) < 0.1 ? "centrado en 0, 0" : `pos: ${cx.toFixed(1)}, ${cy.toFixed(1)} mm`;
+      hoopAlert.textContent = `✓ Dentro del bastidor ${hoop.width_mm} × ${hoop.height_mm} mm (${posTxt})`;
     } else {
       hoopAlert.className = "hoop-badge hoop-error";
-      hoopAlert.textContent = `⚠ ALERTA: El diseño (${st.width_mm.toFixed(1)}×${st.height_mm.toFixed(1)} mm) excede el bastidor ${hoop.width_mm}×${hoop.height_mm} mm.`;
+      hoopAlert.textContent = `⚠ ALERTA: El diseño (${st.width_mm.toFixed(1)}×${st.height_mm.toFixed(1)} mm) se sale del bastidor ${hoop.width_mm}×${hoop.height_mm} mm.`;
     }
   }
 
@@ -1247,6 +1276,10 @@
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
 
+    const md = state.moveDrag;
+    const segDx = (s) => (md.active && (md.scope === "all" || s.colorIdx === md.colorIdx) ? md.dxMm : 0);
+    const segDy = (s) => (md.active && (md.scope === "all" || s.colorIdx === md.colorIdx) ? md.dyMm : 0);
+
     if (isTrueView) {
       // TRUEVIEW 3D CHRONOLOGICAL TWISTED-THREAD CAPSULE ENGINE
       const thickPx = Math.max(2.0, pxPerMm * 0.48);
@@ -1261,8 +1294,10 @@
       for (let i = 0; i < limit; i++) {
         const s = segs[i];
         if (s.type !== "STITCH") continue;
-        ctx.moveTo(toScreenX(s.x1) + shadowDx, toScreenY(s.y1) + shadowDy);
-        ctx.lineTo(toScreenX(s.x2) + shadowDx, toScreenY(s.y2) + shadowDy);
+        const ox = segDx(s);
+        const oy = segDy(s);
+        ctx.moveTo(toScreenX(s.x1 + ox) + shadowDx, toScreenY(s.y1 + oy) + shadowDy);
+        ctx.lineTo(toScreenX(s.x2 + ox) + shadowDx, toScreenY(s.y2 + oy) + shadowDy);
       }
       ctx.stroke();
       ctx.restore();
@@ -1275,8 +1310,8 @@
         for (let i = 0; i < limit; i++) {
           const s = segs[i];
           if (s.type !== "STITCH") continue;
-          const px = toScreenX(s.x2);
-          const py = toScreenY(s.y2);
+          const px = toScreenX(s.x2 + segDx(s));
+          const py = toScreenY(s.y2 + segDy(s));
           ctx.moveTo(px + holeR, py);
           ctx.arc(px, py, holeR, 0, Math.PI * 2);
         }
@@ -1288,10 +1323,12 @@
       for (let i = 0; i < limit; i++) {
         const s = segs[i];
         if (s.type !== "STITCH") continue;
-        const sx1 = toScreenX(s.x1);
-        const sy1 = toScreenY(s.y1);
-        const sx2 = toScreenX(s.x2);
-        const sy2 = toScreenY(s.y2);
+        const ox = segDx(s);
+        const oy = segDy(s);
+        const sx1 = toScreenX(s.x1 + ox);
+        const sy1 = toScreenY(s.y1 + oy);
+        const sx2 = toScreenX(s.x2 + ox);
+        const sy2 = toScreenY(s.y2 + oy);
         const dx = sx2 - sx1;
         const dy = sy2 - sy1;
         const lenPx = Math.hypot(dx, dy);
@@ -1330,8 +1367,10 @@
       for (let i = 0; i < limit; i++) {
         const s = segs[i];
         if (s.type !== "STITCH") continue;
-        ctx.moveTo(toScreenX(s.x1) + 0.7, toScreenY(s.y1) + 0.9);
-        ctx.lineTo(toScreenX(s.x2) + 0.7, toScreenY(s.y2) + 0.9);
+        const ox = segDx(s);
+        const oy = segDy(s);
+        ctx.moveTo(toScreenX(s.x1 + ox) + 0.7, toScreenY(s.y1 + oy) + 0.9);
+        ctx.lineTo(toScreenX(s.x2 + ox) + 0.7, toScreenY(s.y2 + oy) + 0.9);
       }
       ctx.stroke();
 
@@ -1347,8 +1386,10 @@
           ctx.strokeStyle = curColor;
           ctx.beginPath();
         }
-        ctx.moveTo(toScreenX(s.x1), toScreenY(s.y1));
-        ctx.lineTo(toScreenX(s.x2), toScreenY(s.y2));
+        const ox = segDx(s);
+        const oy = segDy(s);
+        ctx.moveTo(toScreenX(s.x1 + ox), toScreenY(s.y1 + oy));
+        ctx.lineTo(toScreenX(s.x2 + ox), toScreenY(s.y2 + oy));
       }
       if (curColor !== null) ctx.stroke();
 
@@ -1359,8 +1400,10 @@
         for (let i = 0; i < limit; i++) {
           const s = segs[i];
           if (s.type !== "STITCH") continue;
-          ctx.moveTo(toScreenX(s.x1) - 0.25, toScreenY(s.y1) - 0.25);
-          ctx.lineTo(toScreenX(s.x2) - 0.25, toScreenY(s.y2) - 0.25);
+          const ox = segDx(s);
+          const oy = segDy(s);
+          ctx.moveTo(toScreenX(s.x1 + ox) - 0.25, toScreenY(s.y1 + oy) - 0.25);
+          ctx.lineTo(toScreenX(s.x2 + ox) - 0.25, toScreenY(s.y2 + oy) - 0.25);
         }
         ctx.stroke();
       }
@@ -1402,35 +1445,40 @@
     }
 
     // Pass 6: Interactive Resize Bounding Box & Corner Handles
-    if (chkShowResizeBox.checked && state.stitchPlan && state.editMode === "none" && (!isTrueView || state.resizeDrag.active)) {
+    if (chkShowResizeBox.checked && state.stitchPlan && (state.editMode === "none" || state.editMode === "move") && (!isTrueView || state.resizeDrag.active || state.moveDrag.active)) {
       const st = state.stitchPlan.stats;
+      const dCx = (st.center_x_mm || 0) + (state.moveDrag.active && state.moveDrag.scope === "all" ? state.moveDrag.dxMm : 0);
+      const dCy = (st.center_y_mm || 0) + (state.moveDrag.active && state.moveDrag.scope === "all" ? state.moveDrag.dyMm : 0);
       const bw = state.resizeDrag.active ? state.resizeDrag.previewW : st.width_mm;
       const bh = state.resizeDrag.active ? state.resizeDrag.previewH : st.height_mm;
-      const bx = toScreenX(-bw * 0.5);
-      const by = toScreenY(-bh * 0.5);
+      const bx = toScreenX(dCx - bw * 0.5);
+      const by = toScreenY(dCy - bh * 0.5);
       const sw = bw * pxPerMm;
       const sh = bh * pxPerMm;
 
       ctx.save();
-      ctx.strokeStyle = state.resizeDrag.active ? "#1d4ed8" : "rgba(37, 99, 235, 0.72)";
-      ctx.lineWidth = state.resizeDrag.active ? 2 : 1.4;
+      const boxCol = state.moveDrag.active ? "#0f766e" : state.resizeDrag.active ? "#1d4ed8" : "rgba(37, 99, 235, 0.72)";
+      ctx.strokeStyle = boxCol;
+      ctx.lineWidth = (state.resizeDrag.active || state.moveDrag.active) ? 2 : 1.4;
       ctx.setLineDash([5, 4]);
       ctx.strokeRect(bx, by, sw, sh);
       ctx.setLineDash([]);
 
-      const corners = [
-        [bx, by],
-        [bx + sw, by],
-        [bx, by + sh],
-        [bx + sw, by + sh],
-      ];
-      corners.forEach(([cx, cy]) => {
-        ctx.fillStyle = "#ffffff";
-        ctx.strokeStyle = "#1d4ed8";
-        ctx.lineWidth = 1.8;
-        ctx.fillRect(cx - 4.5, cy - 4.5, 9, 9);
-        ctx.strokeRect(cx - 4.5, cy - 4.5, 9, 9);
-      });
+      if (state.editMode === "none") {
+        const corners = [
+          [bx, by],
+          [bx + sw, by],
+          [bx, by + sh],
+          [bx + sw, by + sh],
+        ];
+        corners.forEach(([cx, cy]) => {
+          ctx.fillStyle = "#ffffff";
+          ctx.strokeStyle = "#1d4ed8";
+          ctx.lineWidth = 1.8;
+          ctx.fillRect(cx - 4.5, cy - 4.5, 9, 9);
+          ctx.strokeRect(cx - 4.5, cy - 4.5, 9, 9);
+        });
+      }
 
       if (state.resizeDrag.active) {
         const label = `${bw.toFixed(1)} × ${bh.toFixed(1)} mm`;
@@ -1440,6 +1488,16 @@
         ctx.fillRect(bx + sw * 0.5 - tw * 0.5, by - 26, tw, 20);
         ctx.fillStyle = "#ffffff";
         ctx.fillText(label, bx + sw * 0.5 - tw * 0.5 + 7, by - 12);
+      } else if (state.moveDrag.active) {
+        const lbl = state.moveDrag.scope === "layer"
+          ? `Capa ΔX: ${state.moveDrag.dxMm.toFixed(1)}  ΔY: ${state.moveDrag.dyMm.toFixed(1)} mm`
+          : `Pos X: ${dCx.toFixed(1)}  Y: ${dCy.toFixed(1)} mm`;
+        ctx.font = "700 12px Inter, system-ui, sans-serif";
+        const tw = ctx.measureText(lbl).width + 14;
+        ctx.fillStyle = "#0f766e";
+        ctx.fillRect(bx + sw * 0.5 - tw * 0.5, by - 26, tw, 20);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillText(lbl, bx + sw * 0.5 - tw * 0.5 + 7, by - 12);
       }
       ctx.restore();
     }
@@ -1548,9 +1606,13 @@
   function resetManualEditsState() {
     state.objectOverrides = {};
     state.editHistory = [];
+    state.designOffsetX = 0.0;
+    state.designOffsetY = 0.0;
     state.selectedObjectId = null;
     state.hoveredObjectId = null;
     state.activeDiagIdx = 0;
+    inputMoveX.value = "0.0";
+    inputMoveY.value = "0.0";
     syncEditToolbarButtons();
     updatePieceInspector();
     updateAdvisorBubble();
@@ -1572,12 +1634,18 @@
   }
 
   function syncEditToolbarButtons() {
+    btnMoveDesign.classList.toggle("active", state.editMode === "move");
+    moveModeBar.classList.toggle("hidden", state.editMode !== "move");
+    btnMoveAll.classList.toggle("active", state.moveScope === "all");
+    btnMoveLayer.classList.toggle("active", state.moveScope === "layer");
     btnEditObjects.classList.toggle("active", state.editMode === "pick");
     btnBoxErase.classList.toggle("active", state.editMode === "box_erase");
     btnAdvisor.classList.toggle("active", state.showAdvisor);
     btnUndoEdit.classList.toggle("hidden", state.editHistory.length === 0);
     btnResetEdits.classList.toggle("hidden", Object.keys(state.objectOverrides || {}).length === 0);
-    if (state.editMode === "box_erase") {
+    if (state.editMode === "move") {
+      canvasStage.style.cursor = state.moveDrag.active ? "grabbing" : "grab";
+    } else if (state.editMode === "box_erase") {
       canvasStage.style.cursor = "crosshair";
     } else if (state.editMode === "pick") {
       canvasStage.style.cursor = "pointer";
@@ -1593,8 +1661,13 @@
     }
     if (state.editMode === "none") {
       state.boxDrag.active = false;
+      state.moveDrag.active = false;
     }
-    if (state.editMode === "box_erase") {
+    if (state.editMode === "move") {
+      showToast(state.moveScope === "layer"
+        ? "Arrastra cualquier pieza/texto para mover solo esa capa."
+        : "Arrastra para mover todo el diseño por el aro.");
+    } else if (state.editMode === "box_erase") {
       showToast("Arrastra un rectángulo sobre las piezas que quieras borrar.");
     } else if (state.editMode === "pick") {
       showToast("Haz clic en cualquier pieza del lienzo para editarla.");
@@ -1672,6 +1745,9 @@
     piDensity.value = ov.density_mm === null || ov.density_mm === undefined ? "" : String(ov.density_mm);
     piPull.value = ov.pull_comp_mm === null || ov.pull_comp_mm === undefined ? "" : Number(ov.pull_comp_mm).toFixed(2);
     piUnderlay.value = ov.underlay_enabled === null || ov.underlay_enabled === undefined ? "" : String(ov.underlay_enabled);
+    if (manualGuidePanel && !manualGuidePanel.classList.contains("hidden")) {
+      setManualGuideOpen(false);
+    }
     pieceInspector.classList.remove("hidden");
   }
 
@@ -1809,16 +1885,18 @@
   }
 
   function hitResizeCorner(mx, my) {
-    if (!chkShowResizeBox.checked || !state.stitchPlan) return null;
+    if (!chkShowResizeBox.checked || !state.stitchPlan || state.editMode !== "none") return null;
     const st = state.stitchPlan.stats;
+    const dCx = st.center_x_mm || 0;
+    const dCy = st.center_y_mm || 0;
     const { pxPerMm, offsetX, offsetY } = state.view;
-    const halfW = (st.width_mm * 0.5) * pxPerMm;
-    const halfH = (st.height_mm * 0.5) * pxPerMm;
+    const halfW = st.width_mm * 0.5;
+    const halfH = st.height_mm * 0.5;
     const corners = [
-      { id: "tl", x: offsetX - halfW, y: offsetY - halfH },
-      { id: "tr", x: offsetX + halfW, y: offsetY - halfH },
-      { id: "bl", x: offsetX - halfW, y: offsetY + halfH },
-      { id: "br", x: offsetX + halfW, y: offsetY + halfH },
+      { id: "tl", x: offsetX + (dCx - halfW) * pxPerMm, y: offsetY + (dCy - halfH) * pxPerMm },
+      { id: "tr", x: offsetX + (dCx + halfW) * pxPerMm, y: offsetY + (dCy - halfH) * pxPerMm },
+      { id: "bl", x: offsetX + (dCx - halfW) * pxPerMm, y: offsetY + (dCy + halfH) * pxPerMm },
+      { id: "br", x: offsetX + (dCx + halfW) * pxPerMm, y: offsetY + (dCy + halfH) * pxPerMm },
     ];
     for (const c of corners) {
       if (Math.abs(mx - c.x) <= 9 && Math.abs(my - c.y) <= 9) {
@@ -2188,7 +2266,11 @@
   );
 
   canvasStage.addEventListener("mousedown", (e) => {
-    if (e.target.closest("#pieceInspector") || e.target.closest("#advisorBubble")) return;
+    if (
+      e.target.closest("#pieceInspector") ||
+      e.target.closest("#advisorBubble") ||
+      e.target.closest("#moveModeBar")
+    ) return;
     const rect = canvasStage.getBoundingClientRect();
     const mx = e.clientX - rect.left;
     const my = e.clientY - rect.top;
@@ -2198,6 +2280,35 @@
     if (pinIdx !== -1) {
       state.activeDiagIdx = pinIdx;
       updateAdvisorBubble();
+      drawCanvas();
+      return;
+    }
+
+    // 1b. Move mode: drag whole design or single layer directly across the hoop
+    if (state.editMode === "move" && state.stitchPlan) {
+      let scope = state.moveScope;
+      let targetLayerId = null;
+      let targetColorIdx = -1;
+      if (scope === "layer") {
+        const hitObj = hitObjectAt(mx, my);
+        if (hitObj) {
+          targetLayerId = hitObj.layer_id;
+          targetColorIdx = hitObj.color_idx;
+        } else {
+          scope = "all";
+        }
+      }
+      state.moveDrag = {
+        active: true,
+        scope,
+        layerId: targetLayerId,
+        colorIdx: targetColorIdx,
+        startX: mx,
+        startY: my,
+        dxMm: 0,
+        dyMm: 0,
+      };
+      canvasStage.style.cursor = "grabbing";
       drawCanvas();
       return;
     }
@@ -2238,6 +2349,17 @@
     const rect = canvasStage.getBoundingClientRect();
     const mx = e.clientX - rect.left;
     const my = e.clientY - rect.top;
+
+    if (state.moveDrag.active) {
+      state.moveDrag.dxMm = (mx - state.moveDrag.startX) / state.view.pxPerMm;
+      state.moveDrag.dyMm = (my - state.moveDrag.startY) / state.view.pxPerMm;
+      if (state.moveDrag.scope === "all") {
+        inputMoveX.value = (state.designOffsetX + state.moveDrag.dxMm).toFixed(1);
+        inputMoveY.value = (state.designOffsetY + state.moveDrag.dyMm).toFixed(1);
+      }
+      drawCanvas();
+      return;
+    }
 
     if (state.boxDrag.active) {
       state.boxDrag.x1 = mx;
@@ -2302,6 +2424,33 @@
     drawCanvas();
   });
   window.addEventListener("mouseup", () => {
+    if (state.moveDrag.active) {
+      const md = state.moveDrag;
+      state.moveDrag = { active: false, scope: state.moveScope, layerId: null, colorIdx: -1, startX: 0, startY: 0, dxMm: 0, dyMm: 0 };
+      syncEditToolbarButtons();
+      if (Math.hypot(md.dxMm, md.dyMm) >= 0.3) {
+        if (md.scope === "layer" && md.layerId) {
+          const lc = state.layerConfigs.find((x) => x.id === md.layerId);
+          if (lc) {
+            lc.offset_x_mm = Math.max(-150, Math.min(150, Number(lc.offset_x_mm || 0) + md.dxMm));
+            lc.offset_y_mm = Math.max(-150, Math.min(150, Number(lc.offset_y_mm || 0) + md.dyMm));
+            showToast(`Capa movida (ΔX ${md.dxMm.toFixed(1)}, ΔY ${md.dyMm.toFixed(1)} mm).`);
+            runDigitize(true);
+            return;
+          }
+        }
+        state.designOffsetX = Math.max(-150, Math.min(150, state.designOffsetX + md.dxMm));
+        state.designOffsetY = Math.max(-150, Math.min(150, state.designOffsetY + md.dyMm));
+        inputMoveX.value = state.designOffsetX.toFixed(1);
+        inputMoveY.value = state.designOffsetY.toFixed(1);
+        showToast(`Movido a (${state.designOffsetX.toFixed(1)}, ${state.designOffsetY.toFixed(1)} mm).`);
+        runDigitize(true);
+      } else {
+        drawCanvas();
+      }
+      return;
+    }
+
     if (state.boxDrag.active) {
       state.boxDrag.active = false;
       const xMinPx = Math.min(state.boxDrag.x0, state.boxDrag.x1);
@@ -2350,6 +2499,46 @@
     state.view.dragging = false;
   });
 
+  // Move Tool Event Listeners
+  btnMoveDesign.addEventListener("click", () => setEditMode("move"));
+  btnMoveClose.addEventListener("click", () => {
+    state.editMode = "none";
+    syncEditToolbarButtons();
+    drawCanvas();
+  });
+  btnMoveAll.addEventListener("click", () => {
+    state.moveScope = "all";
+    syncEditToolbarButtons();
+    showToast("Arrastra para mover todo el diseño.");
+  });
+  btnMoveLayer.addEventListener("click", () => {
+    state.moveScope = "layer";
+    syncEditToolbarButtons();
+    showToast("Arrastra sobre una pieza/texto para mover solo esa capa.");
+  });
+  inputMoveX.addEventListener("change", () => {
+    state.designOffsetX = Math.max(-150, Math.min(150, parseFloat(inputMoveX.value) || 0));
+    inputMoveX.value = state.designOffsetX.toFixed(1);
+    runDigitize(true);
+  });
+  inputMoveY.addEventListener("change", () => {
+    state.designOffsetY = Math.max(-150, Math.min(150, parseFloat(inputMoveY.value) || 0));
+    inputMoveY.value = state.designOffsetY.toFixed(1);
+    runDigitize(true);
+  });
+  btnMoveCenter.addEventListener("click", () => {
+    state.designOffsetX = 0.0;
+    state.designOffsetY = 0.0;
+    state.layerConfigs.forEach((lc) => {
+      lc.offset_x_mm = 0;
+      lc.offset_y_mm = 0;
+    });
+    inputMoveX.value = "0.0";
+    inputMoveY.value = "0.0";
+    showToast("Diseño centrado en (0, 0).");
+    runDigitize(true);
+  });
+
   // Manual Piece Editor & Advisor Event Listeners
   btnEditObjects.addEventListener("click", () => setEditMode("pick"));
   btnBoxErase.addEventListener("click", () => setEditMode("box_erase"));
@@ -2374,6 +2563,67 @@
     updateAdvisorBubble();
     drawCanvas();
   });
+
+  // Interactive Hybrid Manual Guide Panel
+  function setManualGuideOpen(open) {
+    if (!manualGuidePanel || !btnManualGuide) return;
+    manualGuidePanel.classList.toggle("hidden", !open);
+    btnManualGuide.classList.toggle("active", open);
+  }
+  if (btnManualGuide && manualGuidePanel) {
+    btnManualGuide.addEventListener("click", () => {
+      setManualGuideOpen(manualGuidePanel.classList.contains("hidden"));
+    });
+    if (btnMgClose) {
+      btnMgClose.addEventListener("click", () => setManualGuideOpen(false));
+    }
+    manualGuidePanel.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-guide-action]");
+      if (!btn) return;
+      const action = btn.getAttribute("data-guide-action");
+      if (action === "source_bg") {
+        if (state.trueView) btnTrueView.click();
+        chkShowSourceBg.checked = true;
+        drawCanvas();
+        showToast("Imagen base activada para comparar.");
+      } else if (action === "box_erase") {
+        if (!btnBoxErase.disabled) {
+          setManualGuideOpen(false);
+          setEditMode("box_erase");
+          showToast("Arrastra un rectángulo sobre la zona que quieras borrar.");
+        } else {
+          showToast("Genera primero un picaje para borrar zonas.");
+        }
+      } else if (action === "scroll_text") {
+        inputText.scrollIntoView({ behavior: "smooth", block: "center" });
+        inputText.focus();
+      } else if (action === "move_layer") {
+        if (!btnMoveDesign.disabled) {
+          setManualGuideOpen(false);
+          setEditMode("move");
+          btnMoveLayer.click();
+          showToast("Modo Mover (Solo capa): arrastra el texto o capa al sitio exacto.");
+        } else {
+          showToast("Genera primero un picaje para mover capas.");
+        }
+      } else if (action === "edit_pieces") {
+        if (!btnEditObjects.disabled) {
+          setManualGuideOpen(false);
+          setEditMode("pick");
+          showToast("Haz clic en cualquier pieza del lienzo para editarla o borrarla.");
+        } else {
+          showToast("Genera primero un picaje para editar piezas.");
+        }
+      } else if (action === "simulate") {
+        if (!btnSimPlay.disabled) {
+          setManualGuideOpen(false);
+          btnSimPlay.click();
+        } else {
+          showToast("Genera primero un picaje para simular.");
+        }
+      }
+    });
+  }
 
   btnPiClose.addEventListener("click", () => {
     state.selectedObjectId = null;
@@ -2459,7 +2709,9 @@
         undoLastEdit();
       }
     } else if (e.key === "Escape") {
-      if (state.selectedObjectId) {
+      if (manualGuidePanel && !manualGuidePanel.classList.contains("hidden")) {
+        setManualGuideOpen(false);
+      } else if (state.selectedObjectId) {
         state.selectedObjectId = null;
         updatePieceInspector();
       } else if (state.activeDiagIdx !== null) {

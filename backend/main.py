@@ -60,6 +60,8 @@ class LayerOverride(BaseModel):
     stitch_mode: str = Field(default="auto")
     angle_deg: float | None = Field(default=None, ge=0.0, le=180.0)
     thread_code: str | None = None
+    offset_x_mm: float = Field(default=0.0, ge=-150.0, le=150.0)
+    offset_y_mm: float = Field(default=0.0, ge=-150.0, le=150.0)
 
 
 class ObjectOverride(BaseModel):
@@ -80,7 +82,7 @@ class DigitizeRequest(BaseModel):
     hoop_id: str = Field(default="140x200")
     auto_colors: bool = True
     num_colors: int = Field(default=4, ge=1, le=12)
-    density_mm: float = Field(default=0.36, ge=0.18, le=1.20)
+    density_mm: float = Field(default=0.32, ge=0.18, le=1.20)
     stitch_length_mm: float = Field(default=3.8, ge=1.8, le=6.5)
     pull_comp_mm: float = Field(default=0.30, ge=0.0, le=1.0)
     angle_deg: float = Field(default=45.0, ge=0.0, le=180.0)
@@ -95,6 +97,8 @@ class DigitizeRequest(BaseModel):
     active_color_ids: list[str] | None = None
     layer_overrides: list[LayerOverride] | None = None
     object_overrides: list[ObjectOverride] | None = None
+    design_offset_x_mm: float = Field(default=0.0, ge=-150.0, le=150.0)
+    design_offset_y_mm: float = Field(default=0.0, ge=-150.0, le=150.0)
 
 
 class TextDesignRequest(BaseModel):
@@ -116,7 +120,7 @@ class TextDesignRequest(BaseModel):
     scale_x_pct: float = Field(default=100.0, ge=30.0, le=300.0)
     scale_y_pct: float = Field(default=100.0, ge=30.0, le=300.0)
     hoop_id: str = Field(default="140x200")
-    density_mm: float = Field(default=0.36, ge=0.18, le=1.20)
+    density_mm: float = Field(default=0.32, ge=0.18, le=1.20)
     stitch_length_mm: float = Field(default=3.8, ge=1.8, le=6.5)
     pull_comp_mm: float = Field(default=0.30, ge=0.0, le=1.0)
     angle_deg: float = Field(default=45.0, ge=0.0, le=180.0)
@@ -366,6 +370,8 @@ async def digitize_design(req: DigitizeRequest) -> dict[str, Any]:
             min_area_mm2=req.min_area_mm2,
             layer_overrides=overrides_payload,
             object_overrides=[ov.model_dump() for ov in req.object_overrides] if req.object_overrides else None,
+            design_offset_x_mm=req.design_offset_x_mm,
+            design_offset_y_mm=req.design_offset_y_mm,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -470,6 +476,8 @@ async def create_text_design(req: TextDesignRequest) -> dict[str, Any]:
             stitch_mode="auto",
             trim_distance_mm=req.trim_distance_mm,
             min_area_mm2=req.min_area_mm2,
+            design_offset_x_mm=req.offset_x_mm if req.composition_mode == "replace" else 0.0,
+            design_offset_y_mm=req.offset_y_mm if req.composition_mode == "replace" else 0.0,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

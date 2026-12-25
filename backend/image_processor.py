@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 from shapely.geometry import MultiPolygon, Polygon
+from shapely.ops import unary_union
 from shapely.validation import make_valid
 from sklearn.cluster import KMeans
 from svgpathtools import parse_path
@@ -477,6 +478,17 @@ def _compute_foreground_mask(rgba: np.ndarray, remove_white_bg: bool) -> np.ndar
         ff_mask = np.zeros((h + 4, w + 4), dtype=np.uint8)
         cv2.floodFill(padded, ff_mask, (0, 0), 128, flags=4)
         ext_bg = padded[1:-1, 1:-1] == 128
+        # Second pass: peel exterior-connected soft gray drop-shadow halos (180 <= lum < 242) without entering pure white interiors (>= 242)
+        shadow_cand = ext_bg | ((lum >= 180.0) & (lum < 242.0) & (sat <= 26))
+        padded_s = np.pad(
+            (shadow_cand.astype(np.uint8) * 255),
+            ((1, 1), (1, 1)),
+            mode="constant",
+            constant_values=255,
+        )
+        ff_s = np.zeros((h + 4, w + 4), dtype=np.uint8)
+        cv2.floodFill(padded_s, ff_s, (0, 0), 128, flags=4)
+        ext_bg = padded_s[1:-1, 1:-1] == 128
         fg = fg & (~ext_bg)
 
     return fg
@@ -562,7 +574,20 @@ def _extract_shapely_polygons(
                     holes.append(hole_ring)
             child_idx = int(hier[child_idx][0])  # next sibling hole
 
-        poly = Polygon(shell, holes)
+        shell_geom = Polygon(shell)
+        if not shell_geom.is_valid:
+            shell_geom = make_valid(shell_geom)
+        if holes:
+            hole_geoms = []
+            for h_ring in holes:
+                hg = Polygon(h_ring)
+                if not hg.is_valid:
+                    hg = make_valid(hg)
+                if not hg.is_empty:
+                    hole_geoms.append(hg)
+            poly = shell_geom.difference(unary_union(hole_geoms)) if hole_geoms else shell_geom
+        else:
+            poly = shell_geom
         if not poly.is_valid:
             poly = make_valid(poly)
 
