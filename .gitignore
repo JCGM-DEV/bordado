@@ -1,0 +1,28 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Embroidery generated/uploaded artifacts
+*.jpx
+*.JPX
+*.jef
+*.JEF
+backend/custom_fonts/
+backend/reference_header.jpx
+uploads/
+tmp/
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db
+
+# IDE & environment
+.env
+.vscode/
+.idea/

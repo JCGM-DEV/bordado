@@ -1,0 +1,597 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Elna eXpressive 830 — Picaje Automático de Bordado</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-brand">
+      <div class="brand-badge">ELNA eXpressive 830</div>
+      <div>
+        <h1>Picaje Automático Industrial</h1>
+        <p>Digitalización Tatami, Satén, Underlay y Compensación para <code>.JPX</code> / <code>.JEF</code></p>
+      </div>
+    </div>
+    <div class="topbar-status" id="globalStatus">
+      <span class="status-dot"></span>
+      <span id="statusText">Listo para cargar imagen o SVG</span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- PANEL IZQUIERDO: PARÁMETROS -->
+    <aside class="panel panel-left">
+      <section class="card">
+        <div class="card-header">
+          <h2>1. Diseño de Origen</h2>
+          <button type="button" id="btnSample" class="btn-link" title="Cargar un diseño SVG de muestra">
+            Cargar Ejemplo
+          </button>
+        </div>
+
+        <div id="dropZone" class="drop-zone" tabindex="0">
+          <input type="file" id="fileInput" accept=".png,.jpg,.jpeg,.webp,.svg" hidden />
+          <div class="drop-icon">
+            <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="17 8 12 3 7 8" />
+              <line x1="12" y1="3" x2="12" y2="15" />
+            </svg>
+          </div>
+          <p class="drop-title">Arrastra PNG, JPG o SVG aquí</p>
+          <p class="drop-sub">o haz clic para seleccionar archivo</p>
+          <div id="fileBadge" class="file-badge hidden"></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>2. Tamaño y Bastidor Elna eXpressive 830</h2>
+
+        <div class="form-row-2">
+          <div class="field">
+            <label for="inputWidthMm">Ancho (mm)</label>
+            <input type="number" id="inputWidthMm" min="5" max="300" step="0.5" value="80" />
+          </div>
+          <div class="field">
+            <label for="inputHeightMm">Alto (mm)</label>
+            <input type="number" id="inputHeightMm" min="5" max="300" step="0.5" value="80" />
+          </div>
+        </div>
+
+        <label class="check-item" style="margin-bottom: 8px;">
+          <input type="checkbox" id="chkLockAspect" checked />
+          <span>Mantener proporción (candado)</span>
+        </label>
+
+        <div class="slider-group">
+          <div class="slider-label">
+            <label for="sliderScalePct">Escala rápida</label>
+            <div class="scale-actions">
+              <button type="button" id="btnScaleDown" class="tool-btn-mini" title="Reducir 10%">−10%</button>
+              <span class="val-pill" id="valScalePct">100%</span>
+              <button type="button" id="btnScaleUp" class="tool-btn-mini" title="Ampliar 10%">+10%</button>
+            </div>
+          </div>
+          <input type="range" id="sliderScalePct" min="25" max="250" step="5" value="100" />
+        </div>
+
+        <div class="field">
+          <label for="selectHoop">Bastidor Elna / Janome</label>
+          <select id="selectHoop">
+            <optgroup label="Pequeños / Brazo Libre">
+              <option value="50x50">50 × 50 mm — Bastidor C / FA5 (Monogramas y Brazo Libre)</option>
+              <option value="100x40">100 × 40 mm — Bastidor RE10b / FA10 (Mangas y Puños - Horiz.)</option>
+              <option value="40x100">40 × 100 mm — Bastidor RE10b / FA10 (Mangas y Puños - Vert.)</option>
+            </optgroup>
+            <optgroup label="Medianos / Estándar">
+              <option value="100x100">100 × 100 mm — Bastidor Cuadrado (100 × 100)</option>
+              <option value="110x110">110 × 110 mm — Bastidor A / F Estándar (110 × 110)</option>
+              <option value="126x110">126 × 110 mm — Bastidor B Mediano (Horizontal)</option>
+              <option value="110x126">110 × 126 mm — Bastidor B Mediano (Vertical)</option>
+              <option value="140x140">140 × 140 mm — Bastidor SQ14b (Cuadrado Mediano)</option>
+            </optgroup>
+            <optgroup label="Grandes / Extra Grandes">
+              <option value="140x200" selected>140 × 200 mm — Bastidor RE20b / A Grande (Vertical)</option>
+              <option value="200x140">200 × 140 mm — Bastidor RE20b / A Grande (Horizontal)</option>
+              <option value="170x200">170 × 200 mm — Bastidor RE20a (Vertical)</option>
+              <option value="200x170">200 × 170 mm — Bastidor RE20a (Horizontal)</option>
+              <option value="200x200">200 × 200 mm — Bastidor SQ20b (Cuadrado Grande)</option>
+              <option value="200x280">200 × 280 mm — Bastidor RE28b (Extra Grande - Vertical)</option>
+              <option value="280x200">280 × 200 mm — Bastidor RE28b (Extra Grande - Horizontal)</option>
+              <option value="230x300">230 × 300 mm — Bastidor GR / Giga (230 × 300)</option>
+            </optgroup>
+          </select>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>3. Parámetros de Picaje</h2>
+
+        <div class="field" style="margin-bottom: 10px;">
+          <label for="selectStitchMode">Modo de Puntada</label>
+          <select id="selectStitchMode">
+            <option value="auto" selected>Automático (Plumetís letras/trazos · Tatami áreas)</option>
+            <option value="plumetis">Forzar Plumetís (Satén)</option>
+            <option value="tatami">Forzar Tatami (Relleno)</option>
+          </select>
+        </div>
+
+        <label class="check-item" style="margin-bottom: 8px;">
+          <input type="checkbox" id="chkAutoColors" checked />
+          <span>Detectar hilos automáticamente</span>
+        </label>
+
+        <div class="slider-group">
+          <div class="slider-label">
+            <label for="sliderColors">Número de colores (manual)</label>
+            <span class="val-pill" id="valColors">Auto</span>
+          </div>
+          <input type="range" id="sliderColors" min="1" max="12" step="1" value="4" disabled />
+        </div>
+
+        <div class="slider-group">
+          <div class="slider-label">
+            <label for="sliderDensity">Densidad puntada (mm)</label>
+            <span class="val-pill" id="valDensity">0.36 mm</span>
+          </div>
+          <input type="range" id="sliderDensity" min="0.20" max="0.80" step="0.01" value="0.36" />
+        </div>
+
+        <div class="slider-group">
+          <div class="slider-label">
+            <label for="sliderPullComp">Compensación encogimiento</label>
+            <span class="val-pill" id="valPullComp">0.30 mm</span>
+          </div>
+          <input type="range" id="sliderPullComp" min="0.00" max="0.80" step="0.05" value="0.30" />
+        </div>
+
+        <div class="slider-group">
+          <div class="slider-label">
+            <label for="sliderTrimDist">Cortar hilo si salto supera</label>
+            <span class="val-pill" id="valTrimDist">3 mm</span>
+          </div>
+          <input type="range" id="sliderTrimDist" min="2" max="50" step="1" value="3" />
+        </div>
+
+        <div class="slider-group">
+          <div class="slider-label">
+            <label for="sliderMinArea">Área mínima de detalle (mm²)</label>
+            <span class="val-pill" id="valMinArea">0.6 mm²</span>
+          </div>
+          <input type="range" id="sliderMinArea" min="0.3" max="5.0" step="0.1" value="0.6" />
+        </div>
+
+        <div class="slider-group">
+          <div class="slider-label">
+            <label for="sliderAngle">Ángulo de puntada</label>
+            <span class="val-pill" id="valAngle">45°</span>
+          </div>
+          <input type="range" id="sliderAngle" min="0" max="180" step="5" value="45" />
+        </div>
+
+        <div class="slider-group">
+          <div class="slider-label">
+            <label for="sliderStitchLen">Longitud de puntada</label>
+            <span class="val-pill" id="valStitchLen">3.8 mm</span>
+          </div>
+          <input type="range" id="sliderStitchLen" min="2.0" max="6.0" step="0.2" value="3.8" />
+        </div>
+
+        <div class="checkbox-list">
+          <label class="check-item">
+            <input type="checkbox" id="chkUnderlay" checked />
+            <span>Activar Underlay (Refuerzo borde + base)</span>
+          </label>
+          <label class="check-item">
+            <input type="checkbox" id="chkRemoveWhiteBg" checked />
+            <span>Quitar fondo blanco automáticamente</span>
+          </label>
+          <label class="check-item">
+            <input type="checkbox" id="chkContour" />
+            <span>Añadir contorno (Pespunte / Satén)</span>
+          </label>
+        </div>
+
+        <div id="contourOptions" class="sub-options hidden">
+          <div class="field">
+            <label for="selectContourType">Tipo de contorno</label>
+            <select id="selectContourType">
+              <option value="triple">Pespunte Triple (Triple Run)</option>
+              <option value="satin">Satén / Plumetís (1.2 – 6.0 mm)</option>
+            </select>
+          </div>
+          <div id="satinWidthGroup" class="slider-group hidden">
+            <div class="slider-label">
+              <label for="sliderSatinWidth">Ancho Satén (seguro)</label>
+              <span class="val-pill" id="valSatinWidth">1.6 mm</span>
+            </div>
+            <input type="range" id="sliderSatinWidth" min="1.2" max="6.0" step="0.2" value="1.6" />
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>4. Colores y Capas (Control Wilcom)</h2>
+          <span class="muted-small" id="colorCountHint">0 hilos</span>
+        </div>
+        <div id="colorList" class="color-list">
+          <div class="empty-hint">Sube una imagen o pulsa "Cargar Ejemplo" para analizar la paleta de hilos Janome/Elna.</div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>5. Texto y Monogramas</h2>
+
+        <div class="field" style="margin-bottom: 8px;">
+          <label for="inputText">Texto o Iniciales (soporta varias líneas)</label>
+          <textarea id="inputText" rows="2" placeholder="Ej: ELNA 830 o iniciales JCM"></textarea>
+        </div>
+
+        <div class="field" style="margin-bottom: 8px;">
+          <label for="selectFont">Fuente (Ubuntu / Monograma / Propia)</label>
+          <select id="selectFont">
+            <option value="palladio_bold">Cargando fuentes del sistema...</option>
+          </select>
+          <div class="font-upload-row">
+            <input type="file" id="fontUploadInput" accept=".ttf,.otf" hidden />
+            <button type="button" id="btnUploadFont" class="btn-secondary">+ Subir fuente (.TTF/.OTF)</button>
+          </div>
+        </div>
+
+        <div class="field" style="margin-bottom: 8px;">
+          <label>Alineación (varias líneas)</label>
+          <div class="align-btn-group" role="group" aria-label="Alineación del texto">
+            <button type="button" class="align-btn" data-align="left">Izquierda</button>
+            <button type="button" class="align-btn active" data-align="center">Centro</button>
+            <button type="button" class="align-btn" data-align="right">Derecha</button>
+          </div>
+        </div>
+
+        <div class="form-row-2">
+          <div class="field">
+            <label for="selectTextLayout">Disposición</label>
+            <select id="selectTextLayout">
+              <option value="horizontal">Lineal Horizontal</option>
+              <option value="monogram_classic">Monograma (3 Iniciales)</option>
+              <option value="arc_up">Arco Superior</option>
+              <option value="arc_down">Arco Inferior</option>
+              <option value="vertical">Vertical</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="selectTextFrame">Marco Decorativo</label>
+            <select id="selectTextFrame">
+              <option value="none">Sin marco</option>
+              <option value="circle">Círculo Plumetís</option>
+              <option value="diamond">Rombo Plumetís</option>
+              <option value="shield">Escudo Heráldico</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-row-2">
+          <div class="field">
+            <label for="inputTextHeightMm">Altura letra (mm)</label>
+            <input type="number" id="inputTextHeightMm" min="5" max="150" step="1" value="22" />
+          </div>
+          <div class="field">
+            <label for="inputTextSpacingMm">Espaciado (mm)</label>
+            <input type="number" id="inputTextSpacingMm" min="-3" max="25" step="0.5" value="1.5" />
+          </div>
+        </div>
+
+        <div class="form-row-2">
+          <div class="field">
+            <label for="inputTextScaleX">Escala Ancho (%)</label>
+            <input type="number" id="inputTextScaleX" min="30" max="300" step="5" value="100" />
+          </div>
+          <div class="field">
+            <label for="inputTextScaleY">Escala Alto (%)</label>
+            <input type="number" id="inputTextScaleY" min="30" max="300" step="5" value="100" />
+          </div>
+        </div>
+
+        <div class="slider-group">
+          <div class="slider-label">
+            <label for="sliderTextRotation">Rotación texto (°)</label>
+            <div class="scale-actions">
+              <button type="button" id="btnRotMinus90" class="tool-btn-mini" title="Girar -90°">−90°</button>
+              <button type="button" id="btnRotZero" class="tool-btn-mini" title="Restablecer 0°">0°</button>
+              <button type="button" id="btnRotPlus90" class="tool-btn-mini" title="Girar +90°">+90°</button>
+              <span class="val-pill" id="valTextRotation">0°</span>
+            </div>
+          </div>
+          <input type="range" id="sliderTextRotation" min="-180" max="180" step="1" value="0" />
+        </div>
+
+        <div class="form-row-2">
+          <div class="field">
+            <label for="selectTextThread">Color Hilo Janome</label>
+            <select id="selectTextThread"></select>
+          </div>
+          <div class="field">
+            <label for="selectTextStitchMode">Puntada Texto</label>
+            <select id="selectTextStitchMode">
+              <option value="plumetis" selected>Plumetís (Satén)</option>
+              <option value="auto">Automático</option>
+              <option value="tatami">Tatami</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-row-2">
+          <div class="field">
+            <label for="inputTextOffsetX">Posición X (mm)</label>
+            <input type="number" id="inputTextOffsetX" min="-150" max="150" step="1" value="0" />
+          </div>
+          <div class="field">
+            <label for="inputTextOffsetY">Posición Y (mm)</label>
+            <input type="number" id="inputTextOffsetY" min="-150" max="150" step="1" value="0" />
+          </div>
+        </div>
+
+        <div class="text-btn-row">
+          <button type="button" id="btnCreateText" class="btn-accent">Crear Texto / Monograma</button>
+          <button type="button" id="btnAppendText" class="btn-secondary" disabled>Añadir al Diseño</button>
+        </div>
+      </section>
+
+      <div class="sticky-cta">
+        <button type="button" id="btnDigitize" class="btn-primary" disabled>
+          Generar Picaje
+        </button>
+      </div>
+    </aside>
+
+    <!-- PANEL CENTRAL: LIENZO Y SIMULADOR -->
+    <section class="panel-center">
+      <div class="canvas-toolbar">
+        <div class="toolbar-group">
+          <button type="button" id="btnZoomOut" class="tool-btn" title="Alejar">−</button>
+          <span id="zoomLabel" class="zoom-readout">100%</span>
+          <button type="button" id="btnZoomIn" class="tool-btn" title="Acercar">+</button>
+          <button type="button" id="btnResetView" class="tool-btn" title="Centrar vista">Centrar</button>
+          <span class="toolbar-sep"></span>
+          <button type="button" id="btnEditObjects" class="tool-btn tool-btn-edit" disabled title="Haz clic en cualquier pieza del lienzo para cambiar su puntada, ángulo, grosor o eliminarla">✏️ Editar piezas</button>
+          <button type="button" id="btnBoxErase" class="tool-btn tool-btn-erase" disabled title="Arrastra un rectángulo para borrar todas las piezas de esa zona (ideal para micro-textos)">📦 Borrar zona</button>
+          <button type="button" id="btnAdvisor" class="tool-btn tool-btn-advisor active" disabled title="Mostrar/ocultar consejos y bocadillos automáticos sobre el diseño">💬 Asistente <span id="advisorBadge" class="advisor-badge hidden">0</span></button>
+          <button type="button" id="btnUndoEdit" class="tool-btn hidden" title="Deshacer último cambio manual (Ctrl+Z)">↩️</button>
+          <button type="button" id="btnResetEdits" class="tool-btn hidden" title="Restablecer todas las ediciones manuales de piezas">Restablecer</button>
+        </div>
+        <div class="toolbar-group">
+          <button type="button" id="btnTrueView" class="btn-trueview" title="Alternar vista realista 3D sobre tela">
+            ✨ TrueView 3D
+          </button>
+          <select id="selectFabricBg" class="fabric-select" title="Tela de fondo para TrueView">
+            <option value="linen" selected>Lino Blanco</option>
+            <option value="cream">Crema Natural</option>
+            <option value="denim">Vaquero Denim</option>
+            <option value="black">Algodón Negro</option>
+          </select>
+          <label class="toggle-chip">
+            <input type="checkbox" id="chkShowGrid" checked />
+            <span>Cuadrícula mm</span>
+          </label>
+          <label class="toggle-chip">
+            <input type="checkbox" id="chkShowResizeBox" checked />
+            <span>Caja escalado</span>
+          </label>
+          <label class="toggle-chip">
+            <input type="checkbox" id="chkShowJumps" />
+            <span>Ver saltos</span>
+          </label>
+          <label class="toggle-chip">
+            <input type="checkbox" id="chkShowSourceBg" />
+            <span>Imagen base</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="canvas-stage" id="canvasStage">
+        <canvas id="stitchCanvas"></canvas>
+        <div id="canvasEmptyState" class="canvas-overlay-empty">
+          <div class="empty-card">
+            <h3>Visor de Puntadas Elna eXpressive 830</h3>
+            <p>Arrastra un archivo <strong>PNG, JPG o SVG</strong> al panel izquierdo o pulsa <strong>Cargar Ejemplo</strong> para generar puntadas Tatami reales.</p>
+          </div>
+        </div>
+
+        <!-- Floating Piece Inspector (per-object Wilcom control) -->
+        <div id="pieceInspector" class="piece-inspector hidden" role="dialog" aria-label="Editor de pieza">
+          <div class="pi-header">
+            <div class="pi-title-wrap">
+              <span id="piSwatch" class="color-swatch"></span>
+              <div class="pi-title-col">
+                <div id="piTitle" class="pi-title">Pieza</div>
+                <div id="piSub" class="pi-sub">0 mm² · auto</div>
+              </div>
+            </div>
+            <button type="button" id="btnPiClose" class="pi-close" title="Cerrar (Esc)">×</button>
+          </div>
+          <div class="pi-grid">
+            <div class="field">
+              <label for="piMode">Puntada</label>
+              <select id="piMode">
+                <option value="auto">Auto</option>
+                <option value="tatami">Tatami</option>
+                <option value="plumetis">Plumetís</option>
+                <option value="run">Pespunte 1×</option>
+                <option value="triple_run">Pespunte 3×</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="piAnglePreset">Ángulo</label>
+              <select id="piAnglePreset">
+                <option value="">Auto</option>
+                <option value="0">0°</option>
+                <option value="45">45°</option>
+                <option value="90">90°</option>
+                <option value="135">135°</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="piDensity">Densidad</label>
+              <select id="piDensity">
+                <option value="">Auto</option>
+                <option value="0.28">0.28 mm (alta)</option>
+                <option value="0.36">0.36 mm (normal)</option>
+                <option value="0.45">0.45 mm (ligera)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="piPull">Engrosar</label>
+              <select id="piPull">
+                <option value="">Auto</option>
+                <option value="0.20">+0.20 mm</option>
+                <option value="0.35">+0.35 mm</option>
+                <option value="0.50">+0.50 mm</option>
+              </select>
+            </div>
+            <div class="field pi-span-2">
+              <label for="piUnderlay">Refuerzo (Underlay)</label>
+              <select id="piUnderlay">
+                <option value="">Auto</option>
+                <option value="true">Sí (máxima cobertura)</option>
+                <option value="false">No (más fino)</option>
+              </select>
+            </div>
+          </div>
+          <div class="pi-actions">
+            <button type="button" id="btnPiDelete" class="btn-pi-danger" title="Eliminar esta pieza (Supr)">🗑️ Eliminar pieza</button>
+            <button type="button" id="btnPiReset" class="btn-pi-reset" title="Quitar cambios manuales de esta pieza">Restablecer</button>
+          </div>
+        </div>
+
+        <!-- Floating Advisor Speech Bubble (bocadillo) -->
+        <div id="advisorBubble" class="advisor-bubble hidden" role="status" aria-live="polite">
+          <div id="abTail" class="ab-tail"></div>
+          <div class="ab-header">
+            <span id="abSeverity" class="ab-severity">Consejo</span>
+            <span id="abCounter" class="ab-counter">1 / 1</span>
+            <button type="button" id="btnAbClose" class="pi-close" title="Cerrar bocadillo">×</button>
+          </div>
+          <div id="abTitle" class="ab-title">Título</div>
+          <div id="abMessage" class="ab-message">Mensaje</div>
+          <div class="ab-actions">
+            <button type="button" id="btnAbFix" class="btn-ab-fix">Aplicar solución</button>
+            <button type="button" id="btnAbEdit" class="btn-ab-edit hidden">✏️ Editar</button>
+          </div>
+          <div class="ab-nav">
+            <button type="button" id="btnAbPrev" class="ab-nav-btn">← Anterior</button>
+            <button type="button" id="btnAbNext" class="ab-nav-btn">Siguiente →</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="sim-bar">
+        <button type="button" id="btnSimPlay" class="sim-btn sim-play" disabled>
+          ▶ Simular
+        </button>
+        <button type="button" id="btnSimReset" class="sim-btn" disabled title="Reiniciar simulación">
+          ↺
+        </button>
+        <select id="selectSimSpeed" class="sim-speed" title="Velocidad de simulación">
+          <option value="2">1× (Detalle)</option>
+          <option value="10" selected>5× (Normal)</option>
+          <option value="40">20× (Rápido)</option>
+          <option value="120">50× (Turbo)</option>
+        </select>
+        <input type="range" id="simScrubber" min="0" max="0" value="0" disabled class="sim-scrubber" />
+        <div class="sim-counter">
+          <span id="simActiveSwatch" class="sim-swatch hidden"></span>
+          <span id="simCounterText">0 / 0 pts</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- PANEL DERECHO: RESUMEN Y EXPORTACIÓN -->
+    <aside class="panel panel-right">
+      <section class="card">
+        <h2>Resumen Técnico</h2>
+
+        <div id="hoopAlert" class="hoop-badge hoop-neutral">
+          Esperando picaje...
+        </div>
+
+        <div class="stats-grid">
+          <div class="stat-box">
+            <span class="stat-label">Total Puntadas</span>
+            <strong class="stat-value" id="statStitches">—</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Cambios de Hilo</span>
+            <strong class="stat-value" id="statColorChanges">—</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Dimensiones (mm)</span>
+            <strong class="stat-value" id="statDimensions">—</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Tiempo Est. (600 ppm)</span>
+            <strong class="stat-value" id="statTime">—</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Saltos (JUMP)</span>
+            <strong class="stat-value" id="statJumps">—</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Cortahilos (TRIM)</span>
+            <strong class="stat-value" id="statTrims">—</strong>
+          </div>
+          <div class="stat-box" style="grid-column: 1 / -1;">
+            <span class="stat-label">Detección Automática de Bloques</span>
+            <strong class="stat-value" id="statStitchTypes">—</strong>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Exportar para Elna eXpressive 830</h2>
+        <p class="muted-small export-note">
+          Centrado automático en <code>(0, 0)</code>, remates tie-in/tie-off, filtro &lt; 0.4 mm y división &gt; 7.0 mm aplicados.
+        </p>
+
+        <div class="export-buttons">
+          <button type="button" id="btnExportJpx" class="btn-export btn-jpx" disabled>
+            Exportar <strong>.JPX</strong> (Elna eXpressive 830)
+          </button>
+          <button type="button" id="btnExportJef" class="btn-export btn-jef" disabled>
+            Exportar <strong>.JEF</strong>
+          </button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Secuencia de Hilos</h2>
+        <div id="threadSequence" class="thread-seq">
+          <div class="empty-hint">Aquí aparecerá el orden de hilos Janome/Elna tras generar el picaje.</div>
+        </div>
+      </section>
+
+      <section class="card">
+        <details>
+          <summary class="details-summary">Cabecera .JPX de Referencia (Opcional)</summary>
+          <p class="muted-small" style="margin-top: 8px;">
+            La exportación ya genera formato <code>.JPX</code> nativo tipo Wilcom / Janome (cabecera <code>0x01</code>, tabla de hilos de 44 B y firma <code>JANOME</code>). Opcionalmente puedes subir un <code>.JPX</code> de referencia para inspeccionarlo.
+          </p>
+          <input type="file" id="refJpxInput" accept=".jpx" hidden />
+          <div class="ref-actions">
+            <button type="button" id="btnUploadRefJpx" class="btn-secondary">Subir .JPX Ref</button>
+            <button type="button" id="btnClearRefJpx" class="btn-link hidden">Quitar</button>
+          </div>
+          <div id="refJpxStatus" class="muted-small" style="margin-top: 6px;">Usando formato .JPX nativo Janome/Elna (Wilcom).</div>
+        </details>
+      </section>
+    </aside>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
+

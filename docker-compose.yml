@@ -1,0 +1,12 @@
+services:
+  bordado:
+    build: .
+    container_name: bordado
+    ports:
+      - "8750:8750"
+    volumes:
+      - custom_fonts:/app/backend/custom_fonts
+    restart: unless-stopped
+
+volumes:
+  custom_fonts:
