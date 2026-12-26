@@ -1044,11 +1044,11 @@
     return `rgb(${r},${g},${b})`;
   }
 
-  function getThreadSprite(hexColor, bin) {
-    const key = `${hexColor}_${bin}`;
+  function getThreadSprite(hexColor, bin, isShort = false) {
+    const key = `${hexColor}_${bin}_${isShort ? "s" : "l"}`;
     if (threadSpriteCache[key]) return threadSpriteCache[key];
 
-    const W = 128;
+    const W = isShort ? 40 : 128;
     const H = 32;
     const sp = document.createElement("canvas");
     sp.width = W;
@@ -1078,8 +1078,8 @@
 
     // 1. Subtle contact-occlusion outline so adjacent satin threads visibly separate without gaps
     sctx.save();
-    traceCapsule(0.8);
-    sctx.fillStyle = shadeRgb(base, -68);
+    traceCapsule(isShort ? 1.6 : 0.8);
+    sctx.fillStyle = shadeRgb(base, isShort ? -40 : -68);
     sctx.fill();
     sctx.clip();
 
@@ -1097,15 +1097,20 @@
     sctx.fill();
 
     // 3. Diagonal 2-ply helical filament twist striations (~28 deg across thread body)
-    sctx.lineWidth = 2.4;
-    for (let x = -24; x < W + 24; x += 11) {
-      sctx.strokeStyle = "rgba(0, 0, 0, 0.16)";
+    sctx.lineWidth = isShort ? 1.8 : 2.4;
+    const twistStep = isShort ? 18 : 11;
+    const twistShadow = isShort ? "rgba(0, 0, 0, 0.08)" : "rgba(0, 0, 0, 0.16)";
+    const twistLightA = isShort
+      ? ((0.05 + tSheen * 0.08) * darkAtten).toFixed(2)
+      : ((0.10 + tSheen * 0.18) * darkAtten).toFixed(2);
+    for (let x = -24; x < W + 24; x += twistStep) {
+      sctx.strokeStyle = twistShadow;
       sctx.beginPath();
       sctx.moveTo(x, 2);
       sctx.lineTo(x + 15, H - 2);
       sctx.stroke();
 
-      sctx.strokeStyle = `rgba(255, 255, 255, ${((0.10 + tSheen * 0.18) * darkAtten).toFixed(2)})`;
+      sctx.strokeStyle = `rgba(255, 255, 255, ${twistLightA})`;
       sctx.beginPath();
       sctx.moveTo(x + 4.5, 2);
       sctx.lineTo(x + 19.5, H - 2);
@@ -1348,13 +1353,18 @@
         const theta = Math.atan2(by - ay, bx - ax);
         const sheen = 0.5 + 0.5 * Math.cos(2.0 * (theta - lightAngle));
         const bin = Math.min(11, Math.floor(sheen * 12));
-        const sprite = getThreadSprite(s.color, bin);
+        const lenMm = lenPx / pxPerMm;
+        const isShort = lenMm < 0.85;
+        const effThick = isShort
+          ? thickPx * (0.72 + 0.28 * Math.min(1.0, lenMm / 0.85))
+          : thickPx;
+        const sprite = getThreadSprite(s.color, bin, isShort);
 
-        const padPx = Math.min(thickPx * 0.24, lenPx * 0.10);
+        const padPx = Math.min(effThick * 0.20, lenPx * 0.12);
         ctx.save();
         ctx.translate(ax, ay);
         ctx.rotate(theta);
-        ctx.drawImage(sprite, -padPx, -thickPx * 0.5, lenPx + padPx * 2, thickPx);
+        ctx.drawImage(sprite, -padPx, -effThick * 0.5, lenPx + padPx * 2, effThick);
         ctx.restore();
       }
     } else {

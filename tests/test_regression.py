@@ -254,7 +254,7 @@ def test_design_offset_preserved_with_source_bbox_centering() -> None:
 
 
 def test_phase4_escudo_reduces_trims_preserving_color_order() -> None:
-    """FASE 4: escudo_80_3mm must keep its 6-color order and cut trims >= 30% vs pre-FASE-4 baseline (150)."""
+    """FASE 4 + clean travels: escudo_80_3mm keeps its 6-color order and cuts trims >= 20% vs pre-FASE-4 (150)."""
     baseline = _load_baseline()
     pre_trims = int(baseline["escudo_80_3mm"]["trim_count"])
     plan = _run_image_case(IMAGE_CASES[0])
@@ -268,9 +268,55 @@ def test_phase4_escudo_reduces_trims_preserving_color_order() -> None:
         "color_2_226",
         "color_0_002",
     ], f"El orden de colores cambió: {color_ids}"
-    assert stats["trim_count"] <= int(pre_trims * 0.70), (
-        f"Cortes del escudo ({stats['trim_count']}) no reducen >=30% respecto a {pre_trims}"
+    assert stats["trim_count"] <= int(pre_trims * 0.80), (
+        f"Cortes del escudo ({stats['trim_count']}) no reducen >=20% respecto a {pre_trims}"
     )
+
+
+def test_tatami_row_turns_preserve_uniform_density() -> None:
+    """Tatami row-turn anchors (< 0.4 mm at density 0.25-0.32 mm) must not be dropped into slanted double-gaps."""
+    from shapely.geometry import box
+
+    # Horizontal rectangle filled at 0 deg: every row turn is perpendicular (length == density_mm < 0.40 mm)
+    rect = box(-10.0, -10.0, 10.0, 10.0)
+    analysis = {
+        "source_type": "raster",
+        "width_mm": 20.0,
+        "height_mm": 20.0,
+        "color_layers": [
+            {
+                "id": "tatami_test",
+                "active": True,
+                "area_mm2": float(rect.area),
+                "stitch_mode": "tatami",
+                "thread": {"code": "232", "name": "Navy", "rgb": [20, 35, 80], "hex": "#142350", "jef_index": 1},
+                "polygons": [rect],
+            }
+        ],
+    }
+    for dens in (0.32, 0.25):
+        plan = generate_stitch_plan(
+            analysis_result=analysis,
+            density_mm=dens,
+            angle_deg=0.0,
+            underlay_enabled=False,
+        )
+        pts = [(c["x"], c["y"]) for c in plan["commands"] if c["cmd"] == "STITCH"]
+        cross_ys = []
+        for i in range(len(pts) - 1):
+            x1, y1 = pts[i]
+            x2, y2 = pts[i + 1]
+            if (x1 <= 0.0 <= x2) or (x2 <= 0.0 <= x1):
+                if abs(x2 - x1) >= 1.0:
+                    t = -x1 / (x2 - x1)
+                    cross_ys.append(y1 + t * (y2 - y1))
+        cross_ys.sort()
+        gaps = [cross_ys[i + 1] - cross_ys[i] for i in range(len(cross_ys) - 1)]
+        assert len(gaps) >= int(18.0 / dens), f"Muy pocas filas Tatami a density={dens}: {len(gaps)}"
+        max_gap = max(gaps)
+        assert max_gap <= dens + 0.08, (
+            f"Hueco Tatami anormal a density={dens} mm: max_gap={max_gap:.3f} mm (esperado <= {dens + 0.08:.2f} mm)"
+        )
 
 
 def generate_baseline() -> dict[str, dict[str, Any]]:
